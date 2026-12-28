@@ -566,8 +566,7 @@ public:
           if (o.value == curVal) { lbl = o.label; break; }
         renderer.drawText(toWide(lbl), D2D1::RectF(src.left + 10.f, src.top, src.right - 26.f, src.bottom),
                           th.textPrimary, 12.5f, 400);
-        renderer.drawText(L"▾", D2D1::RectF(src.right - 22.f, src.top, src.right - 6.f, src.bottom),
-                          th.textSecondary, 12.f, 400, 1);
+        paintChevronDown(th, src.right - 14.f, (src.top + src.bottom) * 0.5f);
         y += 42.f;
       } else if (f.type == "path") {
         renderer.drawText(toWide(f.label), D2D1::RectF(x, y, x + cw, y + 18.f), th.textSecondary,
@@ -705,9 +704,18 @@ public:
     }
   }
 
+  void paintChevronDown(const d2d::Theme &th, float cx, float cy) {
+    renderer.brush->SetColor(th.textSecondary);
+    renderer.rt->DrawLine(D2D1::Point2F(cx - 4.f, cy - 2.f), D2D1::Point2F(cx, cy + 2.f),
+                          renderer.brush, 1.3f);
+    renderer.rt->DrawLine(D2D1::Point2F(cx, cy + 2.f), D2D1::Point2F(cx + 4.f, cy - 2.f),
+                          renderer.brush, 1.3f);
+  }
+
   void paintSettingRowSelect(const d2d::Theme &th, float x, float y, float cw,
                              const std::string &label, const std::string &valLabel,
-                             const std::string &id, bool isFirst, bool accentBorder = false) {
+                             const std::string &id, bool isFirst, bool accentBorder = false,
+                             bool isDropdown = true) {
     if (!isFirst) {
       renderer.brush->SetColor(th.strokeSubtle);
       renderer.rt->DrawLine(D2D1::Point2F(x, y), D2D1::Point2F(x + cw, y), renderer.brush, 1.f);
@@ -719,8 +727,14 @@ public:
     bool hov = (hoverId == id);
     renderer.fillRR(crc, 4.f, hov ? th.surfaceCardHover : th.surfaceInput);
     renderer.drawRR(crc, 4.f, accentBorder ? th.accent : th.strokeStrong, accentBorder ? 1.5f : 1.f);
-    renderer.drawText(toWide(valLabel), D2D1::RectF(crc.left + 8.f, crc.top, crc.right - 8.f, crc.bottom),
-                      accentBorder ? th.accent : th.textPrimary, 12.f, 400, 1);
+    if (isDropdown) {
+      renderer.drawText(toWide(valLabel), D2D1::RectF(crc.left + 10.f, crc.top, crc.right - 26.f, crc.bottom),
+                        th.textPrimary, 12.f, 400, 0);
+      paintChevronDown(th, crc.right - 13.f, (crc.top + crc.bottom) * 0.5f);
+    } else {
+      renderer.drawText(toWide(valLabel), D2D1::RectF(crc.left + 8.f, crc.top, crc.right - 8.f, crc.bottom),
+                        accentBorder ? th.accent : th.textPrimary, 12.f, 400, 1);
+    }
   }
 
   void paintSettingRowToggle(const d2d::Theme &th, float x, float y, float cw,
@@ -750,14 +764,14 @@ public:
     std::string hkTxt = recordingHotkey
                             ? (!recPendingMod.empty() ? ("再按 " + recPendingMod + " 双击") : "按下快捷键...")
                             : formatHotkeyDisplay(config->hotkey);
-    paintSettingRowSelect(th, x, y, cw, "全局快捷键", hkTxt, "set_hotkey", true, recordingHotkey);
+    paintSettingRowSelect(th, x, y, cw, "全局快捷键", hkTxt, "set_hotkey", true, recordingHotkey, false);
     y += 44.f;
 
     std::string mTxt = config->mouseTrigger == "MButton"    ? "鼠标中键"
                        : config->mouseTrigger == "XButton1" ? "侧键 1 (后退)"
                        : config->mouseTrigger == "XButton2" ? "侧键 2 (前进)"
                                                             : "关闭";
-    paintSettingRowSelect(th, x, y, cw, "鼠标触发", mTxt + " ▾", "set_mouse", false);
+    paintSettingRowSelect(th, x, y, cw, "鼠标触发", mTxt, "set_mouse", false);
     y += 44.f;
     if (showLong) {
       paintSettingRowToggle(th, x, y, cw, "长按鼠标触发 (防误触)", config->mouseLongPress, "set_longpress", false);
@@ -776,10 +790,10 @@ public:
     std::string pTxt = config->popupPosition == "center" ? "屏幕居中"
                        : config->popupPosition == "last" ? "记住上次位置"
                                                          : "跟随鼠标";
-    paintSettingRowSelect(th, x, y, cw, "弹出位置", pTxt + " ▾", "set_pos", true); y += 44.f;
-    paintSettingRowSelect(th, x, y, cw, "网格列数", std::to_string(config->columns) + " 列 ▾", "set_cols", false); y += 44.f;
+    paintSettingRowSelect(th, x, y, cw, "弹出位置", pTxt, "set_pos", true); y += 44.f;
+    paintSettingRowSelect(th, x, y, cw, "网格列数", std::to_string(config->columns) + " 列", "set_cols", false); y += 44.f;
     std::string tTxt = config->theme == "light" ? "浅色" : (config->theme == "dark" ? "深色" : "跟随系统");
-    paintSettingRowSelect(th, x, y, cw, "外观主题", tTxt + " ▾", "set_theme", false); y += 44.f;
+    paintSettingRowSelect(th, x, y, cw, "外观主题", tTxt, "set_theme", false); y += 44.f;
     paintSettingRowToggle(th, x, y, cw, "失焦自动隐藏", config->hideOnBlur, "set_blur", false); y += 44.f;
     paintSettingRowToggle(th, x, y, cw, "匹配应用时保留全局工具", config->showGlobalWhenContextMatches, "set_keepglobal", false);
     y += 58.f;
