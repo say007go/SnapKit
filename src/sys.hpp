@@ -6,6 +6,7 @@
 #include <psapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <winver.h>
 #include <shlwapi.h>
 #include <shobjidl.h>
 #include <winhttp.h>
@@ -557,6 +558,55 @@ inline bool selectExplorerItems(HWND targetHwnd, const std::vector<std::string> 
   return false;
 }
 
+inline std::string getAppDisplayName(const std::string &appName, const std::string &appPath) {
+  std::string low = toLower(appName);
+  if (low == "explorer.exe") return "资源管理器";
+  if (low == "notepad.exe") return "记事本";
+  if (low == "mspaint.exe") return "画图";
+  if (low == "windowsterminal.exe") return "终端";
+  if (low == "cmd.exe") return "命令提示符";
+  if (low == "powershell.exe" || low == "pwsh.exe") return "PowerShell";
+  if (low == "taskmgr.exe") return "任务管理器";
+
+  if (!appPath.empty()) {
+    std::wstring wp = toWide(appPath);
+    DWORD handle = 0;
+    DWORD sz = GetFileVersionInfoSizeW(wp.c_str(), &handle);
+    if (sz > 0 && sz < 4 * 1024 * 1024) {
+      std::vector<BYTE> buf(sz);
+      if (GetFileVersionInfoW(wp.c_str(), 0, sz, buf.data())) {
+        struct LangCP { WORD lang; WORD cp; };
+        std::vector<LangCP> langs;
+        LangCP *trans = nullptr;
+        UINT tlen = 0;
+        if (VerQueryValueW(buf.data(), L"\\VarFileInfo\\Translation", (LPVOID *)&trans, &tlen) &&
+            trans && tlen >= sizeof(LangCP)) {
+          size_t n = tlen / sizeof(LangCP);
+          for (size_t i = 0; i < n; ++i) langs.push_back(trans[i]);
+        }
+        langs.push_back({0x0804, 0x04B0});
+        langs.push_back({0x0409, 0x04B0});
+        langs.push_back({0x0409, 0x04E4});
+
+        const wchar_t *keys[] = {L"FileDescription", L"ProductName"};
+        for (const wchar_t *k : keys) {
+          for (auto &lc : langs) {
+            wchar_t sub[128];
+            swprintf_s(sub, L"\\StringFileInfo\\%04x%04x\\%s", lc.lang, lc.cp, k);
+            wchar_t *val = nullptr;
+            UINT vlen = 0;
+            if (VerQueryValueW(buf.data(), sub, (LPVOID *)&val, &vlen) && val && vlen > 0) {
+              std::string s = trim(toUtf8(val));
+              if (!s.empty()) return s;
+            }
+          }
+        }
+      }
+    }
+  }
+  return appName.empty() ? "当前应用" : appName;
+}
+
 inline SnapContext captureForegroundContext(HWND hwnd) {
   SnapContext ctx;
   ctx.clipboard = clipboardRead();
@@ -581,6 +631,7 @@ inline SnapContext captureForegroundContext(HWND hwnd) {
       CloseHandle(hp);
     }
   }
+  ctx.appDisplayName = getAppDisplayName(ctx.appName, ctx.appPath);
 
   if (toLower(ctx.appName) == "explorer.exe") {
     std::string dir;

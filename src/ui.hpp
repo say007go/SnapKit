@@ -437,10 +437,16 @@ public:
                           renderer.brush, 1.f);
     float fcy = bodyBottom + footerH * 0.5f;
     bool hasApp = !context.appName.empty();
+    std::string leftStatus = hasApp ? ("当前进程: " + context.appName) : "当前进程: 全局";
+    D2D1_RECT_F procRc = D2D1::RectF(8.f, bodyBottom + 1.f, W - 94.f, H - 1.f);
+    if (hasApp) {
+      hits.push_back({procRc, "footer_proc", "点击复制进程名", false, true});
+      if (hoverId == "footer_proc") {
+        renderer.fillRR(D2D1::RectF(8.f, bodyBottom + 3.f, W - 94.f, H - 3.f), 4.f, th.surfaceCardHover);
+      }
+    }
     renderer.brush->SetColor(hasApp ? th.accent : th.textDisabled);
     renderer.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(15.f, fcy), 3.f, 3.f), renderer.brush);
-
-    std::string leftStatus = hasApp ? ("当前进程: " + context.appName) : "当前进程: 全局";
     std::string rightStatus;
     if (!context.files.empty()) {
       rightStatus = "已选 " + std::to_string(context.files.size()) + " 项";
@@ -454,7 +460,9 @@ public:
       rightStatus = std::to_string(tools.size()) + " 个工具";
     }
     renderer.drawText(toWide(leftStatus),
-                      D2D1::RectF(24.f, bodyBottom, W - 94.f, H), th.textSecondary, 11.f, 400, 0);
+                      D2D1::RectF(24.f, bodyBottom, W - 94.f, H),
+                      (hasApp && hoverId == "footer_proc") ? th.textPrimary : th.textSecondary,
+                      11.f, 400, 0);
     renderer.drawText(toWide(rightStatus),
                       D2D1::RectF(W - 92.f, bodyBottom, W - 12.f, H), th.textDisabled, 11.f, 400, 2);
 
@@ -517,12 +525,11 @@ public:
       if (matchesCurrentApp(t, context.appName)) appList.push_back(&t);
     }
     bool showGlobal = appList.empty() || !config || config->showGlobalWhenContextMatches;
-    if (showGlobal) paintGridSection(th, "全局工具", globalList, x, y, cw);
+    if (showGlobal) paintGridSection(th, "全局", globalList, x, y, cw);
 
-    std::string appLabel =
-        toLower(context.appName) == "explorer.exe"
-            ? "资源管理器"
-            : (context.appName.empty() ? "当前应用" : context.appName);
+    std::string appLabel = !context.appDisplayName.empty()
+                               ? context.appDisplayName
+                               : (context.appName.empty() ? "当前应用" : context.appName);
     paintGridSection(th, appLabel, appList, x, y, cw);
 
     if (globalList.empty() && appList.empty()) {
@@ -953,6 +960,11 @@ public:
 
     if (id == "hdr_back" || id == "form_back") { setView(ViewKind::Home); return; }
     if (id == "hdr_close") { if (onHidePanel) onHidePanel(); return; }
+    if (id == "footer_proc" && !context.appName.empty()) {
+      sys::clipboardWrite(context.appName);
+      showToast("已复制进程名: " + context.appName, false, 1600);
+      return;
+    }
     if (id == "hdr_pin") {
       pinned = !pinned;
       showToast(pinned ? "面板已固定" : "已取消固定", false, 1200);

@@ -74,7 +74,7 @@ $Flags = @(
 $Libs = @(
     "-lwinhttp", "-ld2d1", "-ldwrite", "-lgdi32", "-lshlwapi",
     "-lshell32", "-ldwmapi", "-lcomctl32", "-lcomdlg32",
-    "-lole32", "-loleaut32", "-luuid", "-lpsapi", "-luser32"
+    "-lole32", "-loleaut32", "-luuid", "-lpsapi", "-luser32", "-lversion"
 )
 
 & $ClangPP @Flags (Join-Path $Root "src\app.cpp") $ResObj $QjsLib -o $OutExe @Libs

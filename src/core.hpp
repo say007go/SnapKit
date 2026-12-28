@@ -469,6 +469,7 @@ struct Tool {
 
 struct SnapContext {
   std::string appName;
+  std::string appDisplayName;
   std::string appPath;
   bool hasAppPath = false;
   std::string windowTitle;
