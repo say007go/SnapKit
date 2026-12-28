@@ -1,0 +1,10 @@
+{
+  "id": "open-install-dir",
+  "name": "浏览安装目录",
+  "description": "定位当前活动程序的可执行文件所在目录",
+  "icon": "folder-open",
+  "category": "全局",
+  "apps": ["*"],
+  "mode": "action",
+  "permissions": ["reveal"]
+}

@@ -1,0 +1,166 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://snapkit.local/schemas/tool.schema.json",
+  "title": "SnapKit Plugin Manifest",
+  "description": "Strict manifest schema for SnapKit decoupled JS plugins.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "icon", "apps", "mode"],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "minLength": 2,
+      "maxLength": 48,
+      "description": "Unique kebab-case plugin identifier matching the plugin folder name."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16,
+      "description": "Concise button label shown in the SnapKit panel."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 60,
+      "description": "Short tooltip description without emojis."
+    },
+    "icon": {
+      "type": "string",
+      "enum": [
+        "apps", "flash", "sparkle", "search", "filter", "settings", "wrench",
+        "pin", "star", "history", "clock", "calculator", "translate", "info",
+        "checkmark-circle", "dismiss-circle",
+        "folder", "folder-open", "folder-add", "folder-arrow-up", "folder-arrow-right",
+        "folder-zip", "archive", "document", "document-text", "document-copy",
+        "document-search", "arrow-export", "arrow-import", "delete", "rename", "open",
+        "clipboard", "clipboard-paste", "clipboard-text", "copy", "cut",
+        "text-case-title", "text-align-left", "text-bullet-list", "code-text",
+        "braces", "number-symbol", "broom",
+        "color", "eyedropper", "image", "image-edit", "screenshot", "crop",
+        "resize-image", "camera", "play", "speaker",
+        "window", "window-apps", "window-dev-tools", "desktop", "terminal",
+        "code", "bug", "globe", "link", "qr-code", "lock-closed", "key",
+        "arrow-sync", "power"
+      ],
+      "description": "Built-in Fluent UI System Icons 20px Regular name."
+    },
+    "category": {
+      "type": "string",
+      "maxLength": 16,
+      "default": "通用"
+    },
+    "apps": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Process names where this tool appears, or ['*'] for global."
+    },
+    "require": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": ["selection", "clipboard", "files", "folders", "explorer_dir"]
+      }
+    },
+    "mode": {
+      "type": "string",
+      "enum": ["action", "form", "view"],
+      "description": "Host-rendered interaction mode."
+    },
+    "inputs": {
+      "type": "array",
+      "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "label", "type"],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 24
+          },
+          "type": {
+            "type": "string",
+            "enum": ["text", "textarea", "number", "select", "toggle", "path"]
+          },
+          "placeholder": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "required": {
+            "type": "boolean",
+            "default": false
+          },
+          "default": {
+            "type": ["string", "number", "boolean"]
+          },
+          "min": {
+            "type": "number"
+          },
+          "max": {
+            "type": "number"
+          },
+          "step": {
+            "type": "number"
+          },
+          "pathKind": {
+            "type": "string",
+            "enum": ["file", "folder"]
+          },
+          "options": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["value", "label"],
+              "properties": {
+                "value": { "type": "string" },
+                "label": { "type": "string" }
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "type": { "const": "select" } } },
+            "then": { "required": ["options"] }
+          }
+        ]
+      }
+    },
+    "permissions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "clipboard", "fs", "trash", "reveal", "explorer",
+          "color", "exec", "http", "keys", "url"
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "mode": { "const": "form" } } },
+      "then": {
+        "required": ["inputs"],
+        "properties": {
+          "inputs": { "minItems": 1 }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "template-action",
+  "name": "示例动作",
+  "description": "即点即用型插件模板：直接处理上下文并反馈结果",
+  "icon": "flash",
+  "category": "模板",
+  "apps": ["*"],
+  "require": ["clipboard"],
+  "mode": "action",
+  "permissions": ["clipboard"]
+}

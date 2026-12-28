@@ -1,0 +1,36 @@
+{
+  "id": "template-form",
+  "name": "示例表单",
+  "description": "声明式表单型插件模板：由本体统一渲染 Win11 风格输入框",
+  "icon": "filter",
+  "category": "模板",
+  "apps": ["explorer.exe"],
+  "require": ["explorer_dir"],
+  "mode": "form",
+  "inputs": [
+    {
+      "key": "keyword",
+      "label": "关键词",
+      "type": "text",
+      "placeholder": "输入要匹配的文件名关键词",
+      "required": true
+    },
+    {
+      "key": "matchMode",
+      "label": "匹配方式",
+      "type": "select",
+      "default": "contains",
+      "options": [
+        { "value": "contains", "label": "包含关键词" },
+        { "value": "regex", "label": "正则表达式" }
+      ]
+    },
+    {
+      "key": "caseSensitive",
+      "label": "区分大小写",
+      "type": "toggle",
+      "default": false
+    }
+  ],
+  "permissions": ["fs", "explorer"]
+}

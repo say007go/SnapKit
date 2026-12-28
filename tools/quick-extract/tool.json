@@ -1,0 +1,11 @@
+{
+  "id": "quick-extract",
+  "name": "快速解压",
+  "description": "一键智能解压选中压缩包（单根目录直解，多文件建同名目录）",
+  "icon": "folder-zip",
+  "category": "文件",
+  "apps": ["explorer.exe"],
+  "require": ["files"],
+  "mode": "action",
+  "permissions": ["fs", "exec"]
+}

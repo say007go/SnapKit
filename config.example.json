@@ -1,0 +1,14 @@
+{
+  "hotkey": "Alt+Space",
+  "mouseTrigger": "none",
+  "mouseLongPress": true,
+  "ignoreFullscreen": true,
+  "popupPosition": "cursor",
+  "theme": "system",
+  "columns": 3,
+  "hideOnBlur": true,
+  "launchAtStartup": false,
+  "showGlobalWhenContextMatches": true,
+  "panelWidth": 328,
+  "panelHeight": 320
+}

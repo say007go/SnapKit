@@ -1,0 +1,11 @@
+{
+  "id": "dissolve-folder",
+  "name": "解散文件夹",
+  "description": "将选中文件夹内所有内容移至父目录，空文件夹移入回收站",
+  "icon": "folder-arrow-up",
+  "category": "文件",
+  "apps": ["explorer.exe"],
+  "require": ["folders"],
+  "mode": "action",
+  "permissions": ["fs", "trash"]
+}

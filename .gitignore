@@ -1,0 +1,23 @@
+# Build output & third-party binary runtimes (distribute via GitHub Releases)
+SnapKit.exe
+host/vendor/AutoHotkey64.exe
+host/vendor/Compiler/
+host/vendor/WebView2/64bit/
+host/vendor/WebView2/32bit/
+*.exe
+*.dll
+
+# User-local runtime config & private handoff notes (never push to GitHub)
+config.json
+HANDOFF.local.md
+
+# Runtime cache & logs
+data/
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

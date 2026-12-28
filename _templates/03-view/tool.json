@@ -1,0 +1,10 @@
+{
+  "id": "template-view",
+  "name": "示例视图",
+  "description": "结构化结果视图型插件模板：返回数据由本体按标准卡片渲染",
+  "icon": "eyedropper",
+  "category": "模板",
+  "apps": ["*"],
+  "mode": "view",
+  "permissions": ["color", "clipboard"]
+}

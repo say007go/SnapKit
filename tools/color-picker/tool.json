@@ -1,0 +1,10 @@
+{
+  "id": "color-picker",
+  "name": "取色",
+  "description": "屏幕吸管取色，自动复制 HEX 并展示 RGB / HSL",
+  "icon": "eyedropper",
+  "category": "全局",
+  "apps": ["*"],
+  "mode": "view",
+  "permissions": ["color", "clipboard"]
+}
