@@ -1,11 +1,10 @@
-# Build output & third-party binary runtimes (distribute via GitHub Releases)
+# Build output & intermediate object cache (distribute SnapKit.exe via GitHub Releases)
 SnapKit.exe
-host/vendor/AutoHotkey64.exe
-host/vendor/Compiler/
-host/vendor/WebView2/64bit/
-host/vendor/WebView2/32bit/
+build_cache/
 *.exe
 *.dll
+*.o
+*.a
 
 # User-local runtime config & private handoff notes (never push to GitHub)
 config.json
