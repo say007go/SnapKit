@@ -48,6 +48,7 @@
   - 遵循 [Windows 11 设计原则](https://learn.microsoft.com/zh-cn/windows/apps/design/design-principles)，内置等高 44px `SettingsCard` 设置页与官方 [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons)（20px Regular / Filled）。
 - **极致轻量与零构建便携**
   - 复用系统自带的 WebView2 运行时，界面为原生 HTML / CSS / ES Modules，单文件 `SnapKit.exe` 约 **1.4 MB**。
+  - **三级内存压缩机制**：冷启动零 WebView2 进程（常驻仅 **~6 MB** 私有内存）；呼出时按需启动精简内核（禁用独立 GPU 渲染与冗余后台服务，活跃内存近乎腰斩）；隐藏 3 秒自动挂起降载，闲置 5 分钟自动释放 WebView2 进程树回归 ~6 MB。
   - 修改 `ui/` 或 `tools/` 无需编译，刷新即可生效；运行缓存与错误日志隔离在 `%LOCALAPPDATA%\SnapKit`，程序目录始终干净。
 - **顺手的呼出与场景适配**
   - **多种呼出方式**：支持实时录制全局组合键、**双击修饰键**（双击 `Ctrl` / `Alt` / `Shift`，自动防 `Ctrl+C`/`Alt+Tab` 误触），以及鼠标中键 / 侧键 250ms 长按触发。

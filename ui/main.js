@@ -1,5 +1,5 @@
 import { invokeHost, isHostAvailable, listenHost } from "./core/hostBridge.js";
-import { executePlugin } from "./core/pluginRunner.js";
+import { executePlugin, clearPluginCache } from "./core/pluginRunner.js";
 
 const appEl = document.getElementById("app");
 
@@ -955,6 +955,7 @@ function bindEvents() {
 
 async function refreshTools() {
   if (!isHostAvailable()) return;
+  clearPluginCache();
   state.tools = await invokeHost("cmd_list_tools");
   render();
 }
@@ -963,13 +964,17 @@ async function bootstrap() {
   await injectIconSprite();
 
   if (isHostAvailable()) {
-    const [loadedCfg, loadedPaths] = await Promise.all([
+    const [loadedCfg, loadedPaths, loadedCtx] = await Promise.all([
       invokeHost("cmd_get_config"),
-      invokeHost("cmd_get_paths").catch(() => ({ baseDir: "", toolsDir: "", cacheDir: "" }))
+      invokeHost("cmd_get_paths").catch(() => ({ baseDir: "", toolsDir: "", cacheDir: "" })),
+      invokeHost("cmd_get_context").catch(() => null)
     ]);
     state.config = { ...state.config, ...loadedCfg };
     if (loadedPaths && typeof loadedPaths === "object") {
       state.paths = { ...state.paths, ...loadedPaths };
+    }
+    if (loadedCtx && typeof loadedCtx === "object") {
+      state.context = { ...state.context, ...loadedCtx };
     }
     applyTheme(state.config.theme);
     await refreshTools();

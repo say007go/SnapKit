@@ -28,6 +28,8 @@ global gPanelHwnd := 0
 global gWvc := ""
 global gWv := ""
 global gMsgToken := ""
+global gWvCreating := false
+global gWvSuspended := false
 global gPanelVisible := false
 global gBlurPaused := false
 global gPinned := false
@@ -40,6 +42,8 @@ global gLastPosX := ""
 global gLastPosY := ""
 global gPrevHwnd := 0
 global gLastContext := Map()
+global IDLE_SUSPEND_MS := 3000
+global IDLE_DESTROY_MS := 300000
 
 global ALLOWED_ICONS := Map(
     "apps", 1, "flash", 1, "sparkle", 1, "search", 1, "filter", 1, "settings", 1, "wrench", 1,
@@ -92,8 +96,8 @@ InitTrayMenu() {
     A_TrayMenu.Delete()
     A_TrayMenu.Add("打开 SnapKit", (*) => TogglePanel())
     A_TrayMenu.Add("打开插件目录", (*) => Run('explorer.exe "' TOOLS_DIR '"'))
-    A_TrayMenu.Add("刷新插件列表", (*) => PushHostEvent("snapkit://tools-updated", ""))
-    A_TrayMenu.Add("打开调试工具", (*) => (gWv ? gWv.OpenDevToolsWindow() : ""))
+    A_TrayMenu.Add("刷新插件列表", (*) => (gWv ? PushHostEvent("snapkit://tools-updated", "") : ""))
+    A_TrayMenu.Add("打开调试工具", (*) => OpenDevToolsSafe())
     A_TrayMenu.Add()
     A_TrayMenu.Add("退出", (*) => ExitApp())
     A_TrayMenu.Default := "打开 SnapKit"
@@ -103,7 +107,7 @@ InitTrayMenu() {
 ; 2. 创建 Win11 Acrylic 浮窗与便携 WebView2
 ; ============================================================================
 InitPanelWindow() {
-    global gPanelGui, gPanelHwnd, gWvc, gWv, gMsgToken, gPanelW, gPanelH, gLastPosX, gLastPosY, gConfig
+    global gPanelGui, gPanelHwnd, gPanelW, gPanelH, gLastPosX, gLastPosY, gConfig
     gPanelW := Max(280, Integer(gConfig.Get("panelWidth", DEFAULT_PANEL_W)))
     gPanelH := Max(260, Integer(gConfig.Get("panelHeight", DEFAULT_PANEL_H)))
     if gConfig.Has("panelX") && gConfig.Has("panelY") {
@@ -121,32 +125,112 @@ InitPanelWindow() {
 
     ApplyWin11Style(gPanelHwnd)
 
-    ; Portable WebView2 with isolated data/webview directory (works both compiled and uncompiled)
-    dllPath := BASE_DIR "\host\vendor\WebView2\64bit\WebView2Loader.dll"
-    if !FileExist(dllPath) {
-        dllPath := WEBVIEW_DATA_DIR "\WebView2Loader.dll"
-        if !FileExist(dllPath)
-            FileInstall("vendor\WebView2\64bit\WebView2Loader.dll", WEBVIEW_DATA_DIR "\WebView2Loader.dll", 1)
-    }
-    gWvc := WebView2.CreateControllerAsync(gPanelHwnd, 0, WEBVIEW_DATA_DIR, "", dllPath).await2()
-    gWv := gWvc.CoreWebView2
-    gWvc.DefaultBackgroundColor := 0x00000000 ; transparent for Win11 Acrylic
-    gWvc.Fill()
-    gWvc.IsVisible := true
-
-    ; Map virtual host https://snapkit.local/ -> ui/ (zero-build native ES Modules)
-    gWv.SetVirtualHostNameToFolderMapping("snapkit.local", UI_DIR, 1)
-    gWv.Navigate("https://snapkit.local/index.html")
-
-    gMsgToken := gWv.WebMessageReceived(OnWebMessage)
-
-    ; Auto-hide on blur
+    ; Auto-hide on blur & clean exit
     OnMessage(0x0006, OnWindowActivate)
     OnExit(OnAppExit)
+
+    ; L0 Cold-start: defer WebView2 creation until first panel open, keeping startup RAM minimal (~3-6 MB)
+    TrimSelfMemory()
+}
+
+EnsureWebViewReady() {
+    global gPanelHwnd, gWvc, gWv, gMsgToken, gWvCreating, gWvSuspended
+    if gWvc && gWv
+        return true
+    if gWvCreating
+        return false
+
+    gWvCreating := true
+    try {
+        dllPath := BASE_DIR "\host\vendor\WebView2\64bit\WebView2Loader.dll"
+        if !FileExist(dllPath) {
+            dllPath := WEBVIEW_DATA_DIR "\WebView2Loader.dll"
+            if !FileExist(dllPath)
+                FileInstall("vendor\WebView2\64bit\WebView2Loader.dll", WEBVIEW_DATA_DIR "\WebView2Loader.dll", 1)
+        }
+
+        ; Lean Chromium args: disable GPU process (~85MB saving), extensions, background services, and cap V8 heap
+        opts := {
+            AdditionalBrowserArguments: "--disable-gpu --disable-gpu-compositing --disable-extensions --disable-background-networking --disable-component-update --disable-sync --disable-translate --disable-spell-checking --disable-features=msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion --renderer-process-limit=1 --js-flags=--max-old-space-size=32",
+            AllowSingleSignOnUsingOSPrimaryAccount: false,
+            IsCustomCrashReportingEnabled: true,
+            EnableTrackingPrevention: false,
+            AreBrowserExtensionsEnabled: false
+        }
+
+        gWvc := WebView2.CreateControllerAsync(gPanelHwnd, opts, WEBVIEW_DATA_DIR, "", dllPath).await2()
+        gWv := gWvc.CoreWebView2
+        gWvc.DefaultBackgroundColor := 0x00000000 ; transparent for Win11 Acrylic
+        gWvc.Fill()
+        gWvc.IsVisible := true
+
+        try {
+            s := gWv.Settings
+            s.AreDefaultContextMenusEnabled := false
+            s.AreBrowserAcceleratorKeysEnabled := false
+            s.IsStatusBarEnabled := false
+            s.IsZoomControlEnabled := false
+            s.IsBuiltInErrorPageEnabled := false
+            s.IsSwipeNavigationEnabled := false
+            s.IsPinchZoomEnabled := false
+            s.IsGeneralAutofillEnabled := false
+            s.IsPasswordAutosaveEnabled := false
+        }
+
+        ; Map virtual host https://snapkit.local/ -> ui/ (zero-build native ES Modules)
+        gWv.SetVirtualHostNameToFolderMapping("snapkit.local", UI_DIR, 1)
+        gMsgToken := gWv.WebMessageReceived(OnWebMessage)
+        gWv.Navigate("https://snapkit.local/index.html")
+        gWvSuspended := false
+        return true
+    } finally {
+        gWvCreating := false
+    }
+}
+
+OpenDevToolsSafe() {
+    global gWv
+    if !gWv
+        ShowPanelAtCursor()
+    if gWv
+        try gWv.OpenDevToolsWindow()
+}
+
+SuspendWebView() {
+    global gPanelVisible, gBlurPaused, gWv, gWvSuspended
+    if gPanelVisible || gBlurPaused || !gWv
+        return
+    try gWv.MemoryUsageTargetLevel := 1 ; COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+    try {
+        gWv.TrySuspendAsync()
+        gWvSuspended := true
+    }
+    TrimSelfMemory()
+}
+
+DestroyWebViewIfIdle() {
+    global gPanelVisible, gBlurPaused, gPinned, gWvc, gWv, gMsgToken, gWvSuspended
+    if gPanelVisible || gBlurPaused || gPinned || !gWvc
+        return
+    try gWvc.Close()
+    gWvc := ""
+    gWv := ""
+    gMsgToken := ""
+    gWvSuspended := false
+    TrimSelfMemory()
+}
+
+TrimSelfMemory() {
+    try DllCall("psapi\EmptyWorkingSet", "ptr", DllCall("kernel32\GetCurrentProcess", "ptr"))
 }
 
 OnAppExit(*) {
+    global gWvc
+    SetTimer(SuspendWebView, 0)
+    SetTimer(DestroyWebViewIfIdle, 0)
     OnMessage(0x0006, OnWindowActivate, 0)
+    if IsSet(gWvc) && gWvc
+        try gWvc.Close()
 }
 
 DoEdgeResize(edge) {
@@ -523,10 +607,16 @@ HidePanel() {
         try gWvc.IsVisible := false
     if gPanelGui
         gPanelGui.Hide()
+    ; Schedule L2 quick suspend (3s) and L3 deep idle release (5m)
+    SetTimer(SuspendWebView, -IDLE_SUSPEND_MS)
+    SetTimer(DestroyWebViewIfIdle, -IDLE_DESTROY_MS)
 }
 
 ShowPanelAtCursor() {
-    global gPanelGui, gWvc, gPanelVisible, gBlurPaused, gPrevHwnd, gLastContext, gConfig, gLastPosX, gLastPosY, gPanelW, gPanelH
+    global gPanelGui, gWvc, gWv, gWvSuspended, gPanelVisible, gBlurPaused, gPrevHwnd, gLastContext, gConfig, gLastPosX, gLastPosY, gPanelW, gPanelH
+
+    SetTimer(SuspendWebView, 0)
+    SetTimer(DestroyWebViewIfIdle, 0)
 
     activeHwnd := WinExist("A")
     gPrevHwnd := (activeHwnd && activeHwnd != gPanelHwnd) ? activeHwnd : 0
@@ -550,12 +640,25 @@ ShowPanelAtCursor() {
 
     gBlurPaused := false
     gPanelGui.Show("x" pos.x " y" pos.y " w" gPanelW " h" gPanelH)
+
+    wasCreated := (gWvc != "" && gWv != "")
+    if !wasCreated {
+        EnsureWebViewReady()
+    } else {
+        if gWvSuspended {
+            try gWv.Resume()
+            gWvSuspended := false
+        }
+        try gWv.MemoryUsageTargetLevel := 0 ; COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+    }
+
     if gWvc {
         try gWvc.IsVisible := true
         try gWvc.Fill()
         try gWvc.NotifyParentWindowPositionChanged()
     }
-    PushHostEvent("snapkit://panel-opened", gLastContext)
+    if wasCreated
+        PushHostEvent("snapkit://panel-opened", gLastContext)
     gPanelVisible := true
 }
 
@@ -850,6 +953,9 @@ DispatchCommand(cmd, a) {
         case "cmd_get_config":
             gConfig := LoadConfig()
             return gConfig
+
+        case "cmd_get_context":
+            return gLastContext
 
         case "cmd_get_paths":
             return Map("baseDir", BASE_DIR, "toolsDir", TOOLS_DIR, "cacheDir", CACHE_DIR)

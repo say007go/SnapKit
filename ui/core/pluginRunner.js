@@ -147,28 +147,42 @@ function createScopedApi(permissions) {
   };
 }
 
+const moduleCache = new Map();
+
+export function clearPluginCache() {
+  moduleCache.clear();
+}
+
 export async function executePlugin(tool, context, inputs = {}) {
-  const blob = new Blob([tool.code], { type: "text/javascript" });
-  const moduleUrl = URL.createObjectURL(blob);
+  const id = tool.manifest.id;
+  let cached = moduleCache.get(id);
 
   try {
-    const mod = await import(moduleUrl);
-    if (typeof mod.run !== "function") {
-      return { ok: false, message: `插件 ${tool.manifest.id} 缺少导出的 run() 函数` };
+    if (!cached || cached.code !== tool.code) {
+      const blob = new Blob([tool.code], { type: "text/javascript" });
+      const moduleUrl = URL.createObjectURL(blob);
+      try {
+        const mod = await import(moduleUrl);
+        if (typeof mod.run !== "function") {
+          return { ok: false, message: `插件 ${id} 缺少导出的 run() 函数` };
+        }
+        cached = { code: tool.code, run: mod.run };
+        moduleCache.set(id, cached);
+      } finally {
+        URL.revokeObjectURL(moduleUrl);
+      }
     }
 
     const perms = new Set(tool.manifest.permissions ?? []);
     const api = createScopedApi(perms);
     const frozenContext = Object.freeze({ ...context, files: [...(context.files ?? [])] });
 
-    const result = await mod.run({ context: frozenContext, inputs, api });
+    const result = await cached.run({ context: frozenContext, inputs, api });
     if (!result || typeof result.ok !== "boolean") {
       return { ok: false, message: "插件返回格式不符合 PLUGIN_SPEC 规范" };
     }
     return result;
   } catch (err) {
     return { ok: false, message: err instanceof Error ? err.message : String(err) };
-  } finally {
-    URL.revokeObjectURL(moduleUrl);
   }
 }
