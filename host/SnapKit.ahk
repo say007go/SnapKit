@@ -406,7 +406,7 @@ OnMouseTrigger(mouseKey) {
 TriggerToggle() {
     global gConfig, gPanelVisible
     if !gPanelVisible && gConfig.Get("ignoreFullscreen", true) {
-        hwnd := WinGetID("A")
+        hwnd := WinExist("A")
         if IsFullscreenWindow(hwnd)
             return
     }
@@ -528,7 +528,8 @@ HidePanel() {
 ShowPanelAtCursor() {
     global gPanelGui, gWvc, gPanelVisible, gBlurPaused, gPrevHwnd, gLastContext, gConfig, gLastPosX, gLastPosY, gPanelW, gPanelH
 
-    gPrevHwnd := WinGetID("A")
+    activeHwnd := WinExist("A")
+    gPrevHwnd := (activeHwnd && activeHwnd != gPanelHwnd) ? activeHwnd : 0
     gLastContext := CaptureForegroundContext(gPrevHwnd)
 
     scale := A_ScreenDPI / 96.0
