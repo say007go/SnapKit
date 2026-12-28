@@ -254,6 +254,22 @@ public:
     rt->DrawRoundedRectangle(D2D1::RoundedRect(rc, r, r), brush, w);
   }
 
+  float measureTextHeight(const std::wstring &txt, float maxW, float px = 12.f,
+                          int weight = 400, bool mono = false) {
+    if (!dw || txt.empty() || maxW <= 1.f) return px * 1.4f;
+    const wchar_t *fam = mono ? L"Consolas" : L"Microsoft YaHei UI";
+    auto *fmt = getFormat(fam, px, weight, 0, true);
+    if (!fmt) return px * 1.4f;
+    IDWriteTextLayout *layout = nullptr;
+    if (FAILED(dw->CreateTextLayout(txt.c_str(), (UINT32)txt.size(), fmt, maxW, 2000.f, &layout)) ||
+        !layout)
+      return px * 1.4f;
+    DWRITE_TEXT_METRICS m{};
+    layout->GetMetrics(&m);
+    layout->Release();
+    return std::ceil(m.height);
+  }
+
   void drawText(const std::wstring &txt, D2D1_RECT_F rc, D2D1_COLOR_F col, float px = 12.5f,
                 int weight = 400, int align = 0, bool wrap = false, bool mono = false) {
     const wchar_t *fam = mono ? L"Consolas" : L"Microsoft YaHei UI";

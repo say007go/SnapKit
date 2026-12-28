@@ -159,7 +159,7 @@ public:
     DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
     if (editBgBrush) { DeleteObject(editBgBrush); editBgBrush = nullptr; }
     lastEditDark = isDarkTheme();
-    editBgBrush = CreateSolidBrush(lastEditDark ? RGB(43, 43, 43) : RGB(250, 250, 250));
+    editBgBrush = CreateSolidBrush(lastEditDark ? RGB(36, 36, 36) : RGB(252, 252, 252));
   }
 
   void showToast(const std::string &msg, bool isErr = false, DWORD ms = 2200) {
@@ -813,17 +813,20 @@ public:
   }
 
   void paintCreatePlugin(const d2d::Theme &th, float x, float &y, float cw, float scale) {
-    renderer.drawText(L"想要什么工具？（选填）", D2D1::RectF(x, y, x + cw, y + 18.f), th.textSecondary, 12.f, 400);
-    y += 22.f;
+    renderer.drawText(L"想要什么工具？（选填）", D2D1::RectF(x, y, x + cw, y + 18.f), th.textPrimary, 12.5f, 600);
+    y += 20.f;
+    renderer.drawText(L"例：把选中的 PNG 批量转为 JPG / 格式化剪贴板 JSON",
+                      D2D1::RectF(x, y, x + cw, y + 16.f), th.textSecondary, 11.f, 400);
+    y += 20.f;
     D2D1_RECT_F boxRc = D2D1::RectF(x, y, x + cw, y + 66.f);
-    renderer.fillRR(boxRc, 4.f, th.surfaceInput);
+    renderer.fillRR(boxRc, 4.f, th.dark ? d2d::rgba(36, 36, 36, 0.95f) : d2d::rgba(252, 252, 252, 0.98f));
     renderer.drawRR(boxRc, 4.f, th.strokeStrong, 1.f);
     ensureEditControl("cp_idea", createIdea,
                       D2D1::RectF(boxRc.left + 6.f, boxRc.top + 6.f, boxRc.right - 6.f, boxRc.bottom - 5.f),
                       true, scale);
     y += 76.f;
 
-    renderer.drawText(L"你要把提示词发给哪种 AI？", D2D1::RectF(x, y, x + cw, y + 18.f), th.textSecondary, 12.f, 400);
+    renderer.drawText(L"你要把提示词发给哪种 AI？", D2D1::RectF(x, y, x + cw, y + 18.f), th.textPrimary, 12.5f, 600);
     y += 22.f;
 
     D2D1_RECT_F segRc = D2D1::RectF(x, y, x + cw, y + 34.f);
@@ -844,12 +847,14 @@ public:
     std::wstring hint = isLocal
                             ? L"适用于 Claude Code、Cursor、Antigravity 等能直接读写文件的 AI。提示词自动带入当前路径，写完点「刷新插件」即生效。"
                             : L"适用于 Gemini、ChatGPT、DeepSeek 等网页聊天 AI。内置完整规范，AI 输出代码与一键落盘命令。";
-    D2D1_RECT_F hrc = D2D1::RectF(x, y, x + cw, y + 54.f);
+    float textH = renderer.measureTextHeight(hint, cw - 20.f, 11.5f, 400);
+    float cardH = std::max(46.f, textH + 20.f);
+    D2D1_RECT_F hrc = D2D1::RectF(x, y, x + cw, y + cardH);
     renderer.fillRR(hrc, 6.f, th.surfaceCard);
     renderer.drawRR(hrc, 6.f, th.strokeSubtle, 1.f);
-    renderer.drawText(hint, D2D1::RectF(hrc.left + 10.f, hrc.top + 8.f, hrc.right - 10.f, hrc.bottom - 6.f),
+    renderer.drawText(hint, D2D1::RectF(hrc.left + 10.f, hrc.top + 10.f, hrc.right - 10.f, hrc.bottom - 8.f),
                       th.textSecondary, 11.5f, 400, 0, true);
-    y += 64.f;
+    y += cardH + 10.f;
 
     paintButton(th, D2D1::RectF(x, y, x + cw, y + 34.f), "cp_copy", "复制 AI 提示词", true);
     y += 42.f;

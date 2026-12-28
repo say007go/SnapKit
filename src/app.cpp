@@ -639,7 +639,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       HDC dc = (HDC)wp;
       bool dark = gApp->ui.isDarkTheme();
       SetTextColor(dc, dark ? RGB(243, 243, 243) : RGB(24, 24, 24));
-      SetBkColor(dc, dark ? RGB(43, 43, 43) : RGB(250, 250, 250));
+      SetBkColor(dc, dark ? RGB(36, 36, 36) : RGB(252, 252, 252));
       if (!gApp->ui.editBgBrush) gApp->ui.applyDwmTheme();
       return (LRESULT)gApp->ui.editBgBrush;
     }
