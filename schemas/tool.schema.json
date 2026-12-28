@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://snapkit.local/schemas/tool.schema.json",
+  "$id": "https://github.com/say007go/SnapKit/blob/main/schemas/tool.schema.json",
   "title": "SnapKit Plugin Manifest",
   "description": "Strict manifest schema for SnapKit decoupled JS plugins.",
   "type": "object",

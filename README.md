@@ -117,7 +117,6 @@ snapkit/
     ├── d2d.hpp             # Direct2D / DirectWrite 渲染器、Fluent 2 主题与矢量图标缓存
     ├── ui.hpp              # 面板 UI（网格 / 表单 / 4种结果视图 / 设置页 / AI 创建插件引导）
     ├── icons.inc           # 72 枚编译期矢量化的官方 Fluent 图标数据
-    ├── make_icons.py       # 图标路径生成脚本
     ├── app.rc / app.manifest / snapkit.ico
     └── vendor/quickjs/     # QuickJS-NG v0.9.0 源码（MIT）
 ```

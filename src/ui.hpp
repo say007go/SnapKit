@@ -58,7 +58,7 @@ inline std::string buildAiPluginPrompt(const std::string &mode, const std::strin
            "【执行步骤】\n"
            "1. 先完整阅读 " + baseDir + "\\PLUGIN_SPEC.md、" + baseDir +
            "\\schemas\\tool.schema.json 以及 " + baseDir + "\\_templates\\ 下的模板（若文件存在）。\n"
-           "2. 严格遵守 Host-Owned UI 与单文件铁律：插件只包含 tools/<kebab-case-id>/tool.json 和 main.js；严禁写 HTML/CSS、严禁引入外部 npm 依赖、严禁在 main.js 中相对路径 import 同级文件；图标必须命中官方 Fluent 白名单；删除文件必须用 api.trash()。\n"
+           "2. 严格遵守 Host-Owned UI 与单文件铁律：插件只包含 tools/<kebab-case-id>/tool.json 和 main.js；严禁写 HTML/CSS、严禁引入外部 npm 依赖、严禁在 main.js 中相对路径 import 同级文件；运行时为嵌入式 QuickJS-NG（纯 ES2023，无 window/document/fetch 等浏览器 API，网络请求请使用 api.http.fetch）；图标必须命中官方 Fluent 白名单；删除文件必须用 api.trash()。\n"
            "3. 直接在 " + toolsDir + "\\<plugin-id>\\ 下创建 tool.json 和 main.js（UTF-8 无 BOM），并做语法与 JSON 校验。\n"
            "4. 完成后告诉我插件名称和用法，我点一下 SnapKit 的刷新按钮即可生效。";
   }
@@ -67,7 +67,7 @@ inline std::string buildAiPluginPrompt(const std::string &mode, const std::strin
          "【我的需求】\n" + idea + "\n\n"
          "【核心铁律（违反会被宿主拒绝加载）】\n"
          "1. Host-Owned UI：只包含 tools/<plugin-id>/tool.json 和 main.js 两个文件，严禁写 HTML/CSS 或操作 DOM，严禁外部 npm 依赖。\n"
-         "2. 单文件运行时：禁止相对路径 import 同级 .js 文件，所有逻辑写在 main.js 中。\n"
+         "2. 单文件 QuickJS-NG 运行时：纯 ES2023 环境，无 window / document / fetch / Node 内置模块，禁止相对路径 import 同级 .js 文件，所有逻辑写在 main.js 中。\n"
          "3. 安全删除：凡涉及删除用户文件/目录，必须调用 api.trash(path) 移入回收站，严禁永久删除。\n"
          "4. 现有插件 ID（请勿重名）：" + ids + "\n\n"
          "【tool.json 精确规范】\n"
@@ -83,7 +83,7 @@ inline std::string buildAiPluginPrompt(const std::string &mode, const std::strin
          "  - trash: api.trash(path) | reveal: api.reveal(path) | explorer: api.explorer.select(fileNames)\n"
          "  - color: api.pickColor() -> { hex, rgb, hsl } | null | url: api.openUrl(url)\n"
          "  - exec: api.exec(cmd, argsArray, { cwd? }) -> { code, stdout, stderr }\n"
-         "  - keys: api.sendKeys(shortcut), api.pasteText(text) | http: api.http.fetch(url, options?)\n"
+         "  - keys: api.sendKeys(shortcut), api.pasteText(text) | http: api.http.fetch(url, options?) -> { ok, status, text(), json() }\n"
          "- 返回格式：{ ok: false, message } 或 { ok: true, output }；output.type 仅限：\n"
          "  - silent | toast(message) | copy(text) | copy_and_toast(text, message) | paste(text)\n"
          "  - view_text(title, text, monospace?) | view_kv(title, items:[{label,value,copyable?}], swatch?)\n"

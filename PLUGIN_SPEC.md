@@ -8,7 +8,7 @@
    * **禁止**插件包含任何 `.html`、`.css` 文件或自行创建窗口、操作 DOM、注入样式。
    * 所有按钮、表单、结果视图、错误提示与通知均由 SnapKit 本体按 Windows 11 Fluent 规范统一渲染。
 2. **纯 JS 单文件运行时**
-   * 每个插件目录只包含 `tool.json` 与 `main.js`（因运行时通过 Blob ES Module 动态加载，不支持相对路径 `import` 同级 `.js` 文件）。
+   * 每个插件目录只包含 `tool.json` 与 `main.js`（由本体内置 **QuickJS-NG** ES Module 运行时单文件加载，不支持相对路径 `import` 同级 `.js` 文件；为纯 ES2023 环境，无浏览器 `window`/`document`/`fetch` 或 Node.js 内置模块，网络请求请统一使用 `api.http.fetch`）。
    * **禁止**引入外部 npm 依赖或 `node_modules`，**禁止**假设用户安装了 Python / Node 等外部环境。
    * 如确需调用本机命令行工具（如 `tar.exe`、`7z.exe`、`ffmpeg.exe`），必须通过受控的 `api.exec()` 调用，并在 `tool.json` 中显式声明 `"exec"` 权限。
 3. **安全删除原则**
@@ -111,7 +111,7 @@ export async function run({ context, inputs, api }) {
 * `api.exec(command, args, options?)` -> 静默无黑框执行外部命令，返回 `{ code, stdout, stderr }`（权限：`exec`）
 * `api.openUrl(url)` -> 使用系统默认浏览器打开链接（权限：`url`）
 * `api.sendKeys(shortcut)` / `api.pasteText(text)` -> 向原窗口发送快捷键或粘贴文本（权限：`keys`）
-* `api.http.fetch(url, options?)` -> 发起网络请求（权限：`http`）
+* `api.http.fetch(url, options?)` -> 发起网络请求，返回 `Promise<{ ok, status, text(), json() }>`（权限：`http`）
 
 ### 5.3 标准返回值 `SnapResult`
 
@@ -137,7 +137,7 @@ return { ok: false, message: "具体且可操作的错误原因" };
 
 ## 6. 内置 Fluent UI System Icons 白名单
 
-所有图标均来自 `microsoft/fluentui-system-icons`（20px Regular），通过单文件 SVG Sprite 打包在本体中。插件 `tool.json` 的 `icon` 字段**只能**从以下白名单中选择（新增图标需先同步更新本体 Sprite 与 `schemas/tool.schema.json`）：
+所有图标均来自 `microsoft/fluentui-system-icons`（20px Regular），已预烘焙为矢量路径打包在本体中。插件 `tool.json` 的 `icon` 字段**只能**从以下白名单中选择（新增图标需先同步更新本体矢量图标库与 `schemas/tool.schema.json`）：
 
 * **通用与效率**：`apps`, `flash`, `sparkle`, `search`, `filter`, `settings`, `wrench`, `pin`, `star`, `history`, `clock`, `calculator`, `translate`, `info`, `checkmark-circle`, `dismiss-circle`
 * **文件与资源管理器**：`folder`, `folder-open`, `folder-add`, `folder-arrow-up`, `folder-arrow-right`, `folder-zip`, `archive`, `document`, `document-text`, `document-copy`, `document-search`, `arrow-export`, `arrow-import`, `delete`, `rename`, `open`

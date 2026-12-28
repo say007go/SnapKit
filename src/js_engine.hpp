@@ -561,6 +561,7 @@ inline SnapResult executePlugin(const Tool &tool, const SnapContext &sc,
   JS_FreeValue(ctx, global);
 
   static const char *bootstrapCode = R"(
+    globalThis.console = { log() {}, info() {}, warn() {}, error() {}, debug() {} };
     globalThis.__sk_done = false;
     globalThis.__sk_err = null;
     globalThis.__sk_res = null;
