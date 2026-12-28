@@ -88,6 +88,7 @@ public:
   ID2D1HwndRenderTarget *rt = nullptr;
   ID2D1SolidColorBrush *brush = nullptr;
   std::vector<ID2D1PathGeometry *> iconGeos;
+  ID2D1PathGeometry *githubGeo = nullptr;
   std::unordered_map<std::string, int> iconIndex;
 
   struct FmtKey {
@@ -202,6 +203,7 @@ public:
     for (auto *g : iconGeos)
       if (g) g->Release();
     iconGeos.clear();
+    if (githubGeo) { githubGeo->Release(); githubGeo = nullptr; }
     if (dw) { dw->Release(); dw = nullptr; }
     if (factory) { factory->Release(); factory = nullptr; }
   }
@@ -293,6 +295,61 @@ public:
     m = m * D2D1::Matrix3x2F::Translation(cx, cy);
     rt->SetTransform(m * old);
     rt->FillGeometry(iconGeos[idx], brush);
+    rt->SetTransform(old);
+  }
+
+  void drawGitHub(float cx, float cy, float size, D2D1_COLOR_F col) {
+    if (!factory) return;
+    if (!githubGeo) {
+      if (SUCCEEDED(factory->CreatePathGeometry(&githubGeo))) {
+        ID2D1GeometrySink *sink = nullptr;
+        if (SUCCEEDED(githubGeo->Open(&sink))) {
+          auto P = [](float px, float py) {
+            return D2D1::Point2F(px / 24.f - 0.5f, py / 24.f - 0.5f);
+          };
+          auto C = [&](float x1, float y1, float x2, float y2, float x3, float y3) {
+            sink->AddBezier(D2D1::BezierSegment(P(x1, y1), P(x2, y2), P(x3, y3)));
+          };
+          sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+          sink->BeginFigure(P(12.f, 0.297f), D2D1_FIGURE_BEGIN_FILLED);
+          C(5.37f, 0.297f, 0.f, 5.67f, 0.f, 12.297f);
+          C(0.f, 17.6f, 3.438f, 22.097f, 8.205f, 23.682f);
+          C(8.805f, 23.795f, 9.025f, 23.424f, 9.025f, 23.105f);
+          C(9.025f, 22.82f, 9.015f, 22.065f, 9.01f, 21.065f);
+          C(5.672f, 21.789f, 4.968f, 19.455f, 4.968f, 19.455f);
+          C(4.422f, 18.07f, 3.633f, 17.7f, 3.633f, 17.7f);
+          C(2.546f, 16.956f, 3.717f, 16.971f, 3.717f, 16.971f);
+          C(4.922f, 17.055f, 5.555f, 18.207f, 5.555f, 18.207f);
+          C(6.625f, 20.042f, 8.364f, 19.512f, 9.05f, 19.205f);
+          C(9.158f, 18.429f, 9.467f, 17.9f, 9.81f, 17.6f);
+          C(7.145f, 17.3f, 4.344f, 16.268f, 4.344f, 11.67f);
+          C(4.344f, 10.36f, 4.809f, 9.29f, 5.579f, 8.45f);
+          C(5.444f, 8.147f, 5.039f, 6.927f, 5.684f, 5.274f);
+          C(5.684f, 5.274f, 6.689f, 4.952f, 8.984f, 6.504f);
+          C(9.944f, 6.237f, 10.964f, 6.105f, 11.984f, 6.099f);
+          C(13.004f, 6.105f, 14.024f, 6.237f, 14.984f, 6.504f);
+          C(17.264f, 4.952f, 18.269f, 5.274f, 18.269f, 5.274f);
+          C(18.914f, 6.927f, 18.509f, 8.147f, 18.389f, 8.45f);
+          C(19.154f, 9.29f, 19.619f, 10.36f, 19.619f, 11.67f);
+          C(19.619f, 16.28f, 16.814f, 17.295f, 14.144f, 17.59f);
+          C(14.564f, 17.95f, 14.954f, 18.686f, 14.954f, 19.81f);
+          C(14.954f, 21.416f, 14.939f, 22.706f, 14.939f, 23.096f);
+          C(14.939f, 23.411f, 15.149f, 23.786f, 15.764f, 23.666f);
+          C(20.565f, 22.092f, 24.f, 17.592f, 24.f, 12.297f);
+          C(24.f, 5.67f, 18.627f, 0.297f, 12.f, 0.297f);
+          sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+          sink->Close();
+          sink->Release();
+        }
+      }
+    }
+    if (!githubGeo) return;
+    brush->SetColor(col);
+    D2D1_MATRIX_3X2_F old{};
+    rt->GetTransform(&old);
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(size, size) *
+                     D2D1::Matrix3x2F::Translation(cx, cy) * old);
+    rt->FillGeometry(githubGeo, brush);
     rt->SetTransform(old);
   }
 };

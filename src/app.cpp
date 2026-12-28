@@ -623,7 +623,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       RECT rc{};
       GetClientRect(hwnd, &rc);
       float scale = gApp->ui.getDpi() / 96.f;
-      float viewH = (rc.bottom - rc.top) / scale - 38.f;
+      float viewH = (rc.bottom - rc.top) / scale - 64.f;
       float maxScroll = std::max(0.f, gApp->ui.contentHeight - viewH);
       float next = gApp->ui.scrollY - (delta / 120.f) * 36.f;
       next = std::max(0.f, std::min(next, maxScroll));

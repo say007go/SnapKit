@@ -128,6 +128,7 @@ public:
 
   float scrollY = 0.f;
   float contentHeight = 0.f;
+  float lastBodyBottom = 294.f;
   std::string hoverId;
   std::vector<HitItem> hits;
   std::vector<EditFieldCtrl> edits;
@@ -389,7 +390,7 @@ public:
       rx -= 30.f;
     }
 
-    // Header title + app badge
+    // Header title (clean single title; current process is shown in fixed bottom status bar)
     std::string titleStr = "SnapKit";
     if (view == ViewKind::CreatePlugin) titleStr = "AI 创建插件";
     else if (view == ViewKind::Settings) titleStr = "设置";
@@ -397,22 +398,14 @@ public:
     else if (view == ViewKind::Result && !activeResult.title.empty()) titleStr = activeResult.title;
 
     float titleRight = rx - 6.f;
-    if (view == ViewKind::Home && !context.appName.empty() && titleRight - lx > 110.f) {
-      renderer.drawText(toWide(titleStr), D2D1::RectF(lx, 0, lx + 64.f, headerH), th.textPrimary,
-                        13.f, 600);
-      D2D1_RECT_F badgeRc = D2D1::RectF(lx + 62.f, 10.f, std::min(lx + 185.f, titleRight), 28.f);
-      renderer.fillRR(badgeRc, 4.f, th.surfaceCard);
-      renderer.drawRR(badgeRc, 4.f, th.strokeSubtle, 1.f);
-      renderer.drawText(toWide(context.appName),
-                        D2D1::RectF(badgeRc.left + 6.f, badgeRc.top, badgeRc.right - 6.f, badgeRc.bottom),
-                        th.textSecondary, 11.f, 400, 1);
-    } else {
-      renderer.drawText(toWide(titleStr), D2D1::RectF(lx, 0, titleRight, headerH), th.textPrimary,
-                        13.f, 600);
-    }
+    renderer.drawText(toWide(titleStr), D2D1::RectF(lx, 0, titleRight, headerH), th.textPrimary,
+                      13.f, 600);
 
-    // ---- Body Clip Region ----
-    D2D1_RECT_F bodyRc = D2D1::RectF(0, headerH, W, H);
+    // ---- Body Clip Region (between Header and Fixed Footer) ----
+    const float footerH = 26.f;
+    float bodyBottom = std::max(headerH + 40.f, H - footerH);
+    lastBodyBottom = bodyBottom;
+    D2D1_RECT_F bodyRc = D2D1::RectF(0, headerH, W, bodyBottom);
     renderer.rt->PushAxisAlignedClip(bodyRc, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     float pad = 12.f;
@@ -432,15 +425,42 @@ public:
     }
 
     contentHeight = (y + scrollY) - headerH + pad;
-    float maxScroll = std::max(0.f, contentHeight - (H - headerH));
+    float maxScroll = std::max(0.f, contentHeight - (bodyBottom - headerH));
     if (scrollY > maxScroll) scrollY = maxScroll;
     if (scrollY < 0.f) scrollY = 0.f;
 
     renderer.rt->PopAxisAlignedClip();
 
-    // ---- Toast ----
+    // ---- Fixed Bottom Status Bar (26px) ----
+    renderer.brush->SetColor(th.strokeSubtle);
+    renderer.rt->DrawLine(D2D1::Point2F(0, bodyBottom), D2D1::Point2F(W, bodyBottom),
+                          renderer.brush, 1.f);
+    float fcy = bodyBottom + footerH * 0.5f;
+    bool hasApp = !context.appName.empty();
+    renderer.brush->SetColor(hasApp ? th.accent : th.textDisabled);
+    renderer.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(15.f, fcy), 3.f, 3.f), renderer.brush);
+
+    std::string leftStatus = hasApp ? ("当前进程: " + context.appName) : "当前进程: 全局";
+    std::string rightStatus;
+    if (!context.files.empty()) {
+      rightStatus = "已选 " + std::to_string(context.files.size()) + " 项";
+    } else if (context.hasExplorerDir && !context.explorerDir.empty()) {
+      size_t sl = context.explorerDir.find_last_of("\\/");
+      std::string bn = (sl != std::string::npos && sl + 1 < context.explorerDir.size())
+                           ? context.explorerDir.substr(sl + 1)
+                           : context.explorerDir;
+      rightStatus = bn;
+    } else {
+      rightStatus = std::to_string(tools.size()) + " 个工具";
+    }
+    renderer.drawText(toWide(leftStatus),
+                      D2D1::RectF(24.f, bodyBottom, W - 94.f, H), th.textSecondary, 11.f, 400, 0);
+    renderer.drawText(toWide(rightStatus),
+                      D2D1::RectF(W - 92.f, bodyBottom, W - 12.f, H), th.textDisabled, 11.f, 400, 2);
+
+    // ---- Toast (floats above fixed footer) ----
     if (!toastMsg.empty() && GetTickCount64() < toastUntil) {
-      D2D1_RECT_F trc = D2D1::RectF(12.f, H - 44.f, W - 12.f, H - 12.f);
+      D2D1_RECT_F trc = D2D1::RectF(12.f, bodyBottom - 40.f, W - 12.f, bodyBottom - 8.f);
       renderer.fillRR(trc, 6.f, th.surfaceToast);
       renderer.drawRR(trc, 6.f, toastError ? th.danger : th.strokeStrong, 1.f);
       renderer.drawText(toWide(toastMsg),
@@ -809,7 +829,31 @@ public:
     float half = (cw - 8.f) * 0.5f;
     paintButton(th, D2D1::RectF(x, y, x + half, y + 32.f), "set_open_tools", "打开插件目录");
     paintButton(th, D2D1::RectF(x + half + 8.f, y, x + cw, y + 32.f), "set_open_cfg", "打开配置文件");
-    y += 40.f;
+    y += 44.f;
+
+    // About / Developer Card (GestureDuo style: author + WeChat copy + GitHub link)
+    D2D1_RECT_F aboutRc = D2D1::RectF(x, y, x + cw, y + 40.f);
+    renderer.fillRR(aboutRc, 6.f, th.surfaceCard);
+    renderer.drawRR(aboutRc, 6.f, th.strokeSubtle, 1.f);
+
+    float divX = x + cw - 40.f;
+    D2D1_RECT_F authorRc = D2D1::RectF(x, y, divX, y + 40.f);
+    D2D1_RECT_F ghRc = D2D1::RectF(divX, y, x + cw, y + 40.f);
+    hits.push_back({authorRc, "set_author", "点击复制微信号", false, false});
+    hits.push_back({ghRc, "set_github", "访问 GitHub 项目页", false, false});
+
+    if (hoverId == "set_author") renderer.fillRR(D2D1::RectF(x + 1.f, y + 1.f, divX - 1.f, y + 39.f), 5.f, th.surfaceCardHover);
+    if (hoverId == "set_github") renderer.fillRR(D2D1::RectF(divX + 1.f, y + 1.f, x + cw - 1.f, y + 39.f), 5.f, th.surfaceCardHover);
+
+    renderer.drawText(L"开发者：圣婴  |  微信：say007go",
+                      D2D1::RectF(x + 12.f, y, divX - 6.f, y + 40.f),
+                      hoverId == "set_author" ? th.textPrimary : th.textSecondary, 11.5f, 400, 0);
+    renderer.brush->SetColor(th.strokeSubtle);
+    renderer.rt->DrawLine(D2D1::Point2F(divX, y + 8.f), D2D1::Point2F(divX, y + 32.f),
+                          renderer.brush, 1.f);
+    renderer.drawGitHub(divX + 20.f, y + 20.f, 16.f,
+                        hoverId == "set_github" ? th.accent : th.textPrimary);
+    y += 48.f;
   }
 
   void paintCreatePlugin(const d2d::Theme &th, float x, float &y, float cw, float scale) {
@@ -870,7 +914,7 @@ public:
   // ============================================================================
   const HitItem *hitTest(float dipX, float dipY) const {
     for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
-      if (!it->inHeader && dipY < 38.f) continue;
+      if (!it->inHeader && (dipY < 38.f || dipY >= lastBodyBottom)) continue;
       if (dipX >= it->rc.left && dipX <= it->rc.right && dipY >= it->rc.top && dipY <= it->rc.bottom) {
         return &(*it);
       }
@@ -1019,6 +1063,15 @@ public:
     }
     if (id == "set_open_cfg") {
       ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + configPath + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+      return;
+    }
+    if (id == "set_author") {
+      sys::clipboardWrite("say007go");
+      showToast("已复制微信号：say007go", false, 1800);
+      return;
+    }
+    if (id == "set_github") {
+      sys::openUrl("https://github.com/say007go/SnapKit");
       return;
     }
     if (!config) return;
