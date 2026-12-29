@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-clear-format",
+  "name": "清除格式",
+  "description": "清除 Obsidian 中选中文字的标题、加粗、高亮、颜色和代码格式",
+  "icon": "broom",
+  "category": "文本",
+  "apps": ["Obsidian.exe"],
+  "mode": "action",
+  "permissions": ["clipboard", "keys"]
+}

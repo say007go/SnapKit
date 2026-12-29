@@ -46,8 +46,16 @@ inline bool isSystemDarkMode() {
 // ============================================================================
 // Clipboard
 // ============================================================================
+inline bool openClipboardWithRetry() {
+  for (int i = 0; i < 4; ++i) {
+    if (OpenClipboard(nullptr)) return true;
+    Sleep(10);
+  }
+  return false;
+}
+
 inline std::string clipboardRead() {
-  if (!OpenClipboard(nullptr)) return {};
+  if (!openClipboardWithRetry()) return {};
   std::string out;
   if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
     if (auto *p = (const wchar_t *)GlobalLock(h)) {
@@ -61,7 +69,7 @@ inline std::string clipboardRead() {
 
 inline bool clipboardWrite(const std::string &text) {
   std::wstring w = toWide(text);
-  if (!OpenClipboard(nullptr)) return false;
+  if (!openClipboardWithRetry()) return false;
   EmptyClipboard();
   size_t bytes = (w.size() + 1) * sizeof(wchar_t);
   HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -70,9 +78,18 @@ inline bool clipboardWrite(const std::string &text) {
     return false;
   }
   void *dst = GlobalLock(h);
+  if (!dst) {
+    GlobalFree(h);
+    CloseClipboard();
+    return false;
+  }
   std::memcpy(dst, w.c_str(), bytes);
   GlobalUnlock(h);
-  SetClipboardData(CF_UNICODETEXT, h);
+  if (!SetClipboardData(CF_UNICODETEXT, h)) {
+    GlobalFree(h);
+    CloseClipboard();
+    return false;
+  }
   CloseClipboard();
   return true;
 }
@@ -276,17 +293,43 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
     return res;
   }
 
-  auto readAll = [](HANDLE h, std::string &dst) {
+  auto drainPipe = [](HANDLE h, std::string &dst) {
     char buf[4096];
-    DWORD n = 0;
-    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) dst.append(buf, n);
+    DWORD avail = 0;
+    while (PeekNamedPipe(h, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+      DWORD toRead = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
+      DWORD n = 0;
+      if (!ReadFile(h, buf, toRead, &n, nullptr) || n == 0) break;
+      dst.append(buf, n);
+    }
   };
-  readAll(outR, res.stdoutStr);
-  readAll(errR, res.stderrStr);
-  WaitForSingleObject(pi.hProcess, 60000);
-  DWORD ec = 0;
-  GetExitCodeProcess(pi.hProcess, &ec);
-  res.code = (int)ec;
+
+  constexpr ULONGLONG kTimeoutMs = 60000;
+  ULONGLONG startTick = GetTickCount64();
+  bool timedOut = false;
+  for (;;) {
+    drainPipe(outR, res.stdoutStr);
+    drainPipe(errR, res.stderrStr);
+    DWORD wr = WaitForSingleObject(pi.hProcess, 15);
+    if (wr == WAIT_OBJECT_0) break;
+    if (GetTickCount64() - startTick >= kTimeoutMs) {
+      timedOut = true;
+      TerminateProcess(pi.hProcess, 1);
+      WaitForSingleObject(pi.hProcess, 1000);
+      break;
+    }
+  }
+  drainPipe(outR, res.stdoutStr);
+  drainPipe(errR, res.stderrStr);
+  if (timedOut) {
+    res.code = -1;
+    if (!res.stderrStr.empty()) res.stderrStr += "\n";
+    res.stderrStr += "命令执行超时 (60s)";
+  } else {
+    DWORD ec = 0;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    res.code = (int)ec;
+  }
 
   CloseHandle(outR);
   CloseHandle(errR);
@@ -325,6 +368,7 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
   HINTERNET hSess = WinHttpOpen(L"SnapKit/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSess) { r.error = "WinHTTP 初始化失败"; return r; }
+  WinHttpSetTimeouts(hSess, 5000, 5000, 10000, 10000);
   HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
   if (!hConn) { WinHttpCloseHandle(hSess); r.error = "连接主机失败"; return r; }
 
@@ -379,6 +423,125 @@ inline HWND findActiveExplorerTab(HWND explorerHwnd) {
   return FindWindowExW(explorerHwnd, nullptr, L"ShellTabWindowClass", nullptr);
 }
 
+inline bool isDesktopWindow(HWND hwnd) {
+  if (!hwnd) return false;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  if (!root) root = hwnd;
+  wchar_t cls[64]{};
+  if (GetClassNameW(root, cls, 64) <= 0) return false;
+  return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0;
+}
+
+inline bool isExplorerFolderWindow(HWND hwnd) {
+  if (!hwnd) return false;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  if (!root) root = hwnd;
+  wchar_t cls[64]{};
+  if (GetClassNameW(root, cls, 64) <= 0) return false;
+  return wcscmp(cls, L"CabinetWClass") == 0 || wcscmp(cls, L"ExploreWClass") == 0;
+}
+
+inline IFolderView2 *openDesktopFolderView(IShellWindows *sw) {
+  if (!sw) return nullptr;
+  VARIANT vtEmpty{};
+  VariantInit(&vtEmpty);
+  long hwndDummy = 0;
+  IDispatch *disp = nullptr;
+  if (FAILED(sw->FindWindowSW(&vtEmpty, &vtEmpty, SWC_DESKTOP, &hwndDummy, SWFO_NEEDDISPATCH, &disp)) ||
+      !disp) {
+    return nullptr;
+  }
+  IFolderView2 *fv = nullptr;
+  IServiceProvider *sp = nullptr;
+  if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void **)&sp)) && sp) {
+    IShellBrowser *sb = nullptr;
+    if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void **)&sb)) && sb) {
+      IShellView *sv = nullptr;
+      if (SUCCEEDED(sb->QueryActiveShellView(&sv)) && sv) {
+        sv->QueryInterface(IID_IFolderView2, (void **)&fv);
+        sv->Release();
+      }
+      sb->Release();
+    }
+    sp->Release();
+  }
+  disp->Release();
+  return fv;
+}
+
+inline bool extractFolderViewContext(IFolderView2 *fv, bool fallbackDesktop,
+                                     std::string &outDir, std::vector<std::string> &outFiles) {
+  if (!fv) return false;
+  bool found = false;
+  IPersistFolder2 *pf = nullptr;
+  if (SUCCEEDED(fv->GetFolder(IID_IPersistFolder2, (void **)&pf)) && pf) {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (SUCCEEDED(pf->GetCurFolder(&pidl)) && pidl) {
+      wchar_t pathBuf[MAX_PATH]{};
+      if (SHGetPathFromIDListW(pidl, pathBuf)) {
+        outDir = toUtf8(pathBuf);
+        found = true;
+      }
+      CoTaskMemFree(pidl);
+    }
+    pf->Release();
+  }
+  if (!found && fallbackDesktop) {
+    PWSTR deskDir = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &deskDir)) && deskDir) {
+      outDir = toUtf8(deskDir);
+      CoTaskMemFree(deskDir);
+      found = true;
+    }
+  }
+  if (found) {
+    IShellItemArray *sia = nullptr;
+    if (SUCCEEDED(fv->GetSelection(FALSE, &sia)) && sia) {
+      DWORD sc = 0;
+      sia->GetCount(&sc);
+      for (DWORD k = 0; k < sc; ++k) {
+        IShellItem *si = nullptr;
+        if (SUCCEEDED(sia->GetItemAt(k, &si)) && si) {
+          PWSTR psz = nullptr;
+          if (SUCCEEDED(si->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+            outFiles.push_back(toUtf8(psz));
+            CoTaskMemFree(psz);
+          }
+          si->Release();
+        }
+      }
+      sia->Release();
+    }
+  }
+  return found;
+}
+
+inline void selectFolderViewItems(IFolderView2 *fv, const std::set<std::string> &nameSet) {
+  if (!fv) return;
+  int itemCount = 0;
+  fv->ItemCount(SVGIO_ALLVIEW, &itemCount);
+  bool first = true;
+  for (int idx = 0; idx < itemCount; ++idx) {
+    IShellItem *si = nullptr;
+    if (SUCCEEDED(fv->GetItem(idx, IID_IShellItem, (void **)&si)) && si) {
+      PWSTR psz = nullptr;
+      if (SUCCEEDED(si->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+        std::wstring full(psz);
+        CoTaskMemFree(psz);
+        size_t slash = full.find_last_of(L"\\/");
+        std::string fname = toUtf8(slash == std::wstring::npos ? full : full.substr(slash + 1));
+        if (nameSet.count(toLower(fname))) {
+          DWORD flags = first ? (SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE)
+                              : SVSI_SELECT;
+          fv->SelectItem(idx, flags);
+          first = false;
+        }
+      }
+      si->Release();
+    }
+  }
+}
+
 inline bool queryExplorerContext(HWND targetHwnd, std::string &outDir,
                                  std::vector<std::string> &outFiles) {
   IShellWindows *sw = nullptr;
@@ -386,6 +549,16 @@ inline bool queryExplorerContext(HWND targetHwnd, std::string &outDir,
                               (void **)&sw)) ||
       !sw) {
     return false;
+  }
+
+  if (isDesktopWindow(targetHwnd)) {
+    bool ok = false;
+    if (IFolderView2 *fv = openDesktopFolderView(sw)) {
+      ok = extractFolderViewContext(fv, true, outDir, outFiles);
+      fv->Release();
+    }
+    sw->Release();
+    return ok;
   }
 
   HWND activeTab = findActiveExplorerTab(targetHwnd);
@@ -417,39 +590,7 @@ inline bool queryExplorerContext(HWND targetHwnd, std::string &outDir,
               if (SUCCEEDED(sb->QueryActiveShellView(&sv)) && sv) {
                 IFolderView2 *fv = nullptr;
                 if (SUCCEEDED(sv->QueryInterface(IID_IFolderView2, (void **)&fv)) && fv) {
-                  IPersistFolder2 *pf = nullptr;
-                  if (SUCCEEDED(fv->GetFolder(IID_IPersistFolder2, (void **)&pf)) && pf) {
-                    PIDLIST_ABSOLUTE pidl = nullptr;
-                    if (SUCCEEDED(pf->GetCurFolder(&pidl)) && pidl) {
-                      wchar_t pathBuf[MAX_PATH]{};
-                      if (SHGetPathFromIDListW(pidl, pathBuf)) {
-                        outDir = toUtf8(pathBuf);
-                        found = true;
-                      }
-                      CoTaskMemFree(pidl);
-                    }
-                    pf->Release();
-                  }
-
-                  if (found) {
-                    IShellItemArray *sia = nullptr;
-                    if (SUCCEEDED(fv->GetSelection(FALSE, &sia)) && sia) {
-                      DWORD sc = 0;
-                      sia->GetCount(&sc);
-                      for (DWORD k = 0; k < sc; ++k) {
-                        IShellItem *si = nullptr;
-                        if (SUCCEEDED(sia->GetItemAt(k, &si)) && si) {
-                          PWSTR psz = nullptr;
-                          if (SUCCEEDED(si->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
-                            outFiles.push_back(toUtf8(psz));
-                            CoTaskMemFree(psz);
-                          }
-                          si->Release();
-                        }
-                      }
-                      sia->Release();
-                    }
-                  }
+                  found = extractFolderViewContext(fv, false, outDir, outFiles);
                   fv->Release();
                 }
                 sv->Release();
@@ -483,6 +624,22 @@ inline bool selectExplorerItems(HWND targetHwnd, const std::vector<std::string> 
     return false;
   }
 
+  if (isDesktopWindow(targetHwnd)) {
+    bool ok = false;
+    if (IFolderView2 *fv = openDesktopFolderView(sw)) {
+      selectFolderViewItems(fv, nameSet);
+      fv->Release();
+      ok = true;
+    }
+    sw->Release();
+    if (ok) {
+      SetForegroundWindow(targetHwnd);
+      return true;
+    }
+    err = "未找到桌面视图";
+    return false;
+  }
+
   HWND activeTab = findActiveExplorerTab(targetHwnd);
   long count = 0;
   sw->get_Count(&count);
@@ -512,28 +669,7 @@ inline bool selectExplorerItems(HWND targetHwnd, const std::vector<std::string> 
               if (SUCCEEDED(sb->QueryActiveShellView(&sv)) && sv) {
                 IFolderView2 *fv = nullptr;
                 if (SUCCEEDED(sv->QueryInterface(IID_IFolderView2, (void **)&fv)) && fv) {
-                  int itemCount = 0;
-                  fv->ItemCount(SVGIO_ALLVIEW, &itemCount);
-                  bool first = true;
-                  for (int idx = 0; idx < itemCount; ++idx) {
-                    IShellItem *si = nullptr;
-                    if (SUCCEEDED(fv->GetItem(idx, IID_IShellItem, (void **)&si)) && si) {
-                      PWSTR psz = nullptr;
-                      if (SUCCEEDED(si->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
-                        std::wstring full(psz);
-                        CoTaskMemFree(psz);
-                        size_t slash = full.find_last_of(L"\\/");
-                        std::string fname = toUtf8(slash == std::wstring::npos ? full : full.substr(slash + 1));
-                        if (nameSet.count(toLower(fname))) {
-                          DWORD flags = first ? (SVSI_SELECT | SVSI_DESELECTOTHERS | SVSI_ENSUREVISIBLE)
-                                              : SVSI_SELECT;
-                          fv->SelectItem(idx, flags);
-                          first = false;
-                        }
-                      }
-                      si->Release();
-                    }
-                  }
+                  selectFolderViewItems(fv, nameSet);
                   ok = true;
                   fv->Release();
                 }
@@ -631,16 +767,37 @@ inline SnapContext captureForegroundContext(HWND hwnd) {
       CloseHandle(hp);
     }
   }
-  ctx.appDisplayName = getAppDisplayName(ctx.appName, ctx.appPath);
-
   if (toLower(ctx.appName) == "explorer.exe") {
-    std::string dir;
-    std::vector<std::string> files;
-    if (queryExplorerContext(hwnd, dir, files)) {
-      ctx.explorerDir = std::move(dir);
-      ctx.hasExplorerDir = true;
-      ctx.files = std::move(files);
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    if (isExplorerFolderWindow(root)) {
+      ctx.appDisplayName = "资源管理器";
+      std::string dir;
+      std::vector<std::string> files;
+      if (queryExplorerContext(root, dir, files)) {
+        ctx.explorerDir = std::move(dir);
+        ctx.hasExplorerDir = true;
+        ctx.files = std::move(files);
+      }
+    } else if (isDesktopWindow(root)) {
+      ctx.appDisplayName = "桌面";
+      std::string dir;
+      std::vector<std::string> files;
+      if (queryExplorerContext(root, dir, files)) {
+        ctx.explorerDir = std::move(dir);
+        ctx.hasExplorerDir = true;
+        ctx.files = std::move(files);
+      }
+    } else {
+      // Other explorer.exe shell windows (taskbar, tray, notifications, operation dialogs, etc.)
+      // should not masquerade as File Explorer or Desktop.
+      ctx.appName.clear();
+      ctx.appPath.clear();
+      ctx.hasAppPath = false;
+      ctx.appDisplayName.clear();
     }
+  } else {
+    ctx.appDisplayName = getAppDisplayName(ctx.appName, ctx.appPath);
   }
   return ctx;
 }
@@ -716,6 +873,18 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
     case WM_RBUTTONDOWN:
       st->done = true;
       st->cancelled = true;
+      return 0;
+    case WM_CAPTURECHANGED:
+      if ((HWND)lp != hwnd) {
+        st->done = true;
+        st->cancelled = true;
+      }
+      return 0;
+    case WM_ACTIVATE:
+      if (LOWORD(wp) == WA_INACTIVE) {
+        st->done = true;
+        st->cancelled = true;
+      }
       return 0;
     case WM_KEYDOWN:
       if (wp == VK_ESCAPE) {
@@ -805,7 +974,13 @@ inline PickedColor pickScreenColor() {
   SetCapture(ov);
 
   MSG msg{};
-  while (!st.done && GetMessageW(&msg, nullptr, 0, 0)) {
+  while (!st.done) {
+    BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+    if (gm <= 0) {
+      if (gm == 0) PostQuitMessage((int)msg.wParam);
+      st.cancelled = true;
+      break;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
@@ -866,11 +1041,24 @@ inline void sendShortcutToWindow(HWND targetHwnd, const std::string &shortcut) {
   SendInput((UINT)in.size(), in.data(), sizeof(INPUT));
 }
 
-inline void syncStartupShortcut(bool enabled) {
+inline std::wstring getStartupShortcutPath() {
   PWSTR startupDir = nullptr;
-  if (FAILED(SHGetKnownFolderPath(FOLDERID_Startup, 0, nullptr, &startupDir)) || !startupDir) return;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_Startup, 0, nullptr, &startupDir)) || !startupDir) return L"";
   std::wstring lnkPath = std::wstring(startupDir) + L"\\SnapKit.lnk";
   CoTaskMemFree(startupDir);
+  return lnkPath;
+}
+
+inline bool hasStartupShortcut() {
+  std::wstring lnkPath = getStartupShortcutPath();
+  if (lnkPath.empty()) return false;
+  DWORD attr = GetFileAttributesW(lnkPath.c_str());
+  return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+inline void syncStartupShortcut(bool enabled) {
+  std::wstring lnkPath = getStartupShortcutPath();
+  if (lnkPath.empty()) return;
 
   if (!enabled) {
     DeleteFileW(lnkPath.c_str());

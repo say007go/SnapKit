@@ -1,0 +1,11 @@
+{
+  "id": "copy-file-path",
+  "name": "文件路径",
+  "description": "复制选中文件的绝对路径，并可一键复制文件名或主名；未选中时复制当前目录",
+  "icon": "document-copy",
+  "category": "文件",
+  "apps": ["explorer.exe"],
+  "require": ["explorer_dir"],
+  "mode": "view",
+  "permissions": ["clipboard", "fs"]
+}

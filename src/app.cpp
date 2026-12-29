@@ -18,6 +18,8 @@ constexpr UINT WM_APP_TRIGGER = WM_APP + 2;
 constexpr UINT_PTR TIMER_TOAST = 9001;
 constexpr UINT_PTR TIMER_BLUR_HIDE = 9002;
 constexpr UINT_PTR TIMER_MOUSE_LONGPRESS = 9003;
+constexpr UINT_PTR TIMER_HOTKEY_SINGLE_COMMIT = 9004;
+constexpr UINT_PTR TIMER_TOOLTIP = 9005;
 
 constexpr UINT ID_TRAY_OPEN = 1001;
 constexpr UINT ID_TRAY_TOOLS = 1002;
@@ -25,12 +27,13 @@ constexpr UINT ID_TRAY_RELOAD = 1003;
 constexpr UINT ID_TRAY_EXIT = 1004;
 
 // ============================================================================
-// Parsed Hotkey Specification (Combo OR Double-Tap Modifier)
+// Parsed Hotkey Specification (Combo, Single-Tap OR Double-Tap Modifier)
 // ============================================================================
 struct ParsedHotkey {
   bool valid = false;
+  bool isSingleTap = false;
   bool isDoubleTap = false;
-  int doubleMod = 0; // 1=Ctrl, 2=Alt, 3=Shift
+  int tapMod = 0; // 1=Ctrl, 2=Alt, 3=Shift
   bool reqCtrl = false;
   bool reqAlt = false;
   bool reqShift = false;
@@ -131,9 +134,12 @@ ParsedHotkey parseHotkeyString(const std::string &spec) {
   ParsedHotkey ph;
   std::string s = toLower(trim(spec));
   if (s.empty()) return ph;
-  if (s == "ctrl+ctrl") { ph.valid = true; ph.isDoubleTap = true; ph.doubleMod = 1; return ph; }
-  if (s == "alt+alt") { ph.valid = true; ph.isDoubleTap = true; ph.doubleMod = 2; return ph; }
-  if (s == "shift+shift") { ph.valid = true; ph.isDoubleTap = true; ph.doubleMod = 3; return ph; }
+  if (s == "ctrl" || s == "control") { ph.valid = true; ph.isSingleTap = true; ph.tapMod = 1; return ph; }
+  if (s == "alt") { ph.valid = true; ph.isSingleTap = true; ph.tapMod = 2; return ph; }
+  if (s == "shift") { ph.valid = true; ph.isSingleTap = true; ph.tapMod = 3; return ph; }
+  if (s == "ctrl+ctrl") { ph.valid = true; ph.isDoubleTap = true; ph.tapMod = 1; return ph; }
+  if (s == "alt+alt") { ph.valid = true; ph.isDoubleTap = true; ph.tapMod = 2; return ph; }
+  if (s == "shift+shift") { ph.valid = true; ph.isDoubleTap = true; ph.tapMod = 3; return ph; }
 
   size_t pos = 0;
   while (pos < spec.size()) {
@@ -172,9 +178,10 @@ struct AppState {
   HHOOK kbHook = nullptr;
   HHOOK mouseHook = nullptr;
 
-  // Double-tap modifier tracking in WH_KEYBOARD_LL
+  // Single/double-tap modifier tracking in WH_KEYBOARD_LL
   int dtDownMod = 0;
   bool dtOtherKeyPressed = false;
+  ULONGLONG dtDownTick = 0;
   int dtLastTapMod = 0;
   ULONGLONG dtLastTapTick = 0;
 
@@ -195,6 +202,7 @@ void updateParsedHotkey() {
   gApp->parsedHotkey = parseHotkeyString(gApp->config.hotkey);
   gApp->dtDownMod = 0;
   gApp->dtOtherKeyPressed = false;
+  gApp->dtDownTick = 0;
   gApp->dtLastTapMod = 0;
   gApp->dtLastTapTick = 0;
 }
@@ -206,8 +214,10 @@ void savePanelGeometry() {
   float scale = gApp->ui.getDpi() / 96.f;
   int wDip = std::max(280, (int)std::round((rc.right - rc.left) / scale));
   int hDip = std::max(260, (int)std::round((rc.bottom - rc.top) / scale));
-  bool changed = (gApp->config.panelWidth != wDip || gApp->config.panelHeight != hDip ||
+  bool changed = (!gApp->config.hasPos || gApp->config.panelWidth != wDip ||
+                  gApp->config.panelHeight != hDip ||
                   gApp->config.panelX != rc.left || gApp->config.panelY != rc.top);
+  gApp->config.hasPos = true;
   gApp->config.panelWidth = wDip;
   gApp->config.panelHeight = hDip;
   gApp->config.panelX = rc.left;
@@ -218,18 +228,33 @@ void savePanelGeometry() {
 void hidePanel() {
   if (!gApp || !gApp->hwnd) return;
   KillTimer(gApp->hwnd, TIMER_BLUR_HIDE);
+  KillTimer(gApp->hwnd, TIMER_TOOLTIP);
+  gApp->ui.hoverTip.clear();
+  gApp->ui.showHoverTip = false;
   if (IsWindowVisible(gApp->hwnd)) {
     savePanelGeometry();
     gApp->ui.clearEdits();
     ShowWindow(gApp->hwnd, SW_HIDE);
   }
   if (gApp->ui.recordingHotkey) {
+    KillTimer(gApp->hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
     gApp->ui.recordingHotkey = false;
     gApp->ui.recPendingMod.clear();
   }
   // Release D2D render target + trim working set for ultra-low background RAM (~2-3 MB)
   gApp->ui.renderer.releaseTarget();
   sys::trimWorkingSet();
+}
+
+void forceForeground(HWND hwnd) {
+  HWND fg = GetForegroundWindow();
+  DWORD curTid = GetCurrentThreadId();
+  DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+  bool attached = (fgTid != 0 && fgTid != curTid && AttachThreadInput(fgTid, curTid, TRUE));
+  BringWindowToTop(hwnd);
+  SetForegroundWindow(hwnd);
+  SetActiveWindow(hwnd);
+  if (attached) AttachThreadInput(fgTid, curTid, FALSE);
 }
 
 void showPanel(bool fromTrigger) {
@@ -277,8 +302,8 @@ void showPanel(bool fromTrigger) {
   if (gApp->config.popupPosition == "center") {
     x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - wPx) / 2;
     y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - hPx) / 2;
-  } else if (gApp->config.popupPosition == "last" && gApp->config.panelX >= -30000 &&
-             gApp->config.panelY >= -30000) {
+  } else if (gApp->config.popupPosition == "last" && gApp->config.hasPos &&
+             gApp->config.panelX >= -30000 && gApp->config.panelY >= -30000) {
     POINT p = sys::clampToMonitorWorkArea(gApp->config.panelX, gApp->config.panelY, wPx, hPx);
     x = p.x;
     y = p.y;
@@ -290,8 +315,7 @@ void showPanel(bool fromTrigger) {
 
   gApp->ui.applyDwmTheme();
   SetWindowPos(gApp->hwnd, HWND_TOPMOST, x, y, wPx, hPx, SWP_SHOWWINDOW);
-  ShowWindow(gApp->hwnd, SW_SHOW);
-  SetForegroundWindow(gApp->hwnd);
+  forceForeground(gApp->hwnd);
   InvalidateRect(gApp->hwnd, nullptr, FALSE);
   UpdateWindow(gApp->hwnd);
 }
@@ -308,8 +332,28 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
       UINT vk = kb->vkCode;
       int mk = modKindFromVk(vk);
 
-      if (gApp->parsedHotkey.isDoubleTap) {
-        int targetMod = gApp->parsedHotkey.doubleMod;
+      if (gApp->parsedHotkey.isSingleTap) {
+        int targetMod = gApp->parsedHotkey.tapMod;
+        if (isDown) {
+          if (mk == targetMod) {
+            if (gApp->dtDownMod != targetMod) {
+              gApp->dtDownMod = targetMod;
+              gApp->dtOtherKeyPressed = false;
+              gApp->dtDownTick = GetTickCount64();
+            }
+          } else {
+            gApp->dtOtherKeyPressed = true;
+          }
+        } else if (isUp && mk == targetMod) {
+          if (gApp->dtDownMod == targetMod && !gApp->dtOtherKeyPressed &&
+              (GetTickCount64() - gApp->dtDownTick) <= 600) {
+            PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+          }
+          gApp->dtDownMod = 0;
+          gApp->dtOtherKeyPressed = false;
+        }
+      } else if (gApp->parsedHotkey.isDoubleTap) {
+        int targetMod = gApp->parsedHotkey.tapMod;
         if (isDown) {
           if (mk == targetMod) {
             if (gApp->dtDownMod != targetMod) {
@@ -353,41 +397,49 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
-  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey &&
-      gApp->config.mouseTrigger != "none") {
+  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey) {
     auto *ms = (MSLLHOOKSTRUCT *)lp;
     if (!(ms->flags & LLMHF_INJECTED)) {
-      bool matchDown = false, matchUp = false;
-      const auto &mt = gApp->config.mouseTrigger;
-      if (mt == "MButton") {
-        matchDown = (wp == WM_MBUTTONDOWN);
-        matchUp = (wp == WM_MBUTTONUP);
-      } else if (mt == "XButton1") {
-        WORD xb = HIWORD(ms->mouseData);
-        matchDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON1);
-        matchUp = (wp == WM_XBUTTONUP && xb == XBUTTON1);
-      } else if (mt == "XButton2") {
-        WORD xb = HIWORD(ms->mouseData);
-        matchDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON2);
-        matchUp = (wp == WM_XBUTTONUP && xb == XBUTTON2);
+      if (gApp->dtDownMod != 0 &&
+          (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
+           wp == WM_XBUTTONDOWN || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL)) {
+        gApp->dtOtherKeyPressed = true;
+        gApp->dtLastTapMod = 0;
       }
 
-      if (matchDown) {
-        if (gApp->config.mouseLongPress) {
-          gApp->mouseBtnDown = true;
-          gApp->mouseLongConsumed = false;
-          SetTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS, 250, nullptr);
-        } else {
-          PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
-          return 1;
+      if (gApp->config.mouseTrigger != "none") {
+        bool matchDown = false, matchUp = false;
+        const auto &mt = gApp->config.mouseTrigger;
+        if (mt == "MButton") {
+          matchDown = (wp == WM_MBUTTONDOWN);
+          matchUp = (wp == WM_MBUTTONUP);
+        } else if (mt == "XButton1") {
+          WORD xb = HIWORD(ms->mouseData);
+          matchDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON1);
+          matchUp = (wp == WM_XBUTTONUP && xb == XBUTTON1);
+        } else if (mt == "XButton2") {
+          WORD xb = HIWORD(ms->mouseData);
+          matchDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON2);
+          matchUp = (wp == WM_XBUTTONUP && xb == XBUTTON2);
         }
-      } else if (matchUp) {
-        if (gApp->mouseBtnDown) {
-          gApp->mouseBtnDown = false;
-          KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
-          if (gApp->mouseLongConsumed) {
+
+        if (matchDown) {
+          if (gApp->config.mouseLongPress) {
+            gApp->mouseBtnDown = true;
             gApp->mouseLongConsumed = false;
-            return 1; // Swallow up after long-press trigger
+            SetTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS, 250, nullptr);
+          } else {
+            PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+            return 1;
+          }
+        } else if (matchUp) {
+          if (gApp->mouseBtnDown) {
+            gApp->mouseBtnDown = false;
+            KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
+            if (gApp->mouseLongConsumed) {
+              gApp->mouseLongConsumed = false;
+              return 1; // Swallow up after long-press trigger
+            }
           }
         }
       }
@@ -499,6 +551,22 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           gApp->mouseLongConsumed = true;
           showPanel(true);
         }
+      } else if (wp == TIMER_HOTKEY_SINGLE_COMMIT) {
+        KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
+        if (gApp->ui.recordingHotkey && !gApp->ui.recPendingMod.empty() && gApp->recModDown == 0) {
+          std::string combo = gApp->ui.recPendingMod;
+          gApp->config.hotkey = combo;
+          gApp->ui.recordingHotkey = false;
+          gApp->ui.recPendingMod.clear();
+          updateParsedHotkey();
+          gApp->ui.saveAndNotify("快捷键已更新为 单按 " + combo);
+        }
+      } else if (wp == TIMER_TOOLTIP) {
+        KillTimer(hwnd, TIMER_TOOLTIP);
+        if (!gApp->ui.hoverTip.empty()) {
+          gApp->ui.showHoverTip = true;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
       }
       return 0;
     }
@@ -582,26 +650,42 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       float dipY = GET_Y_LPARAM(lp) / scale;
       const auto *h = gApp->ui.hitTest(dipX, dipY);
       std::string nid = (h && !h->disabled) ? h->id : "";
+      std::string ntip = h ? h->tooltip : "";
+      bool needPaint = false;
       if (nid != gApp->ui.hoverId) {
         gApp->ui.hoverId = nid;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        needPaint = true;
       }
+      if (ntip != gApp->ui.hoverTip) {
+        gApp->ui.hoverTip = ntip;
+        gApp->ui.hoverTipRc = h ? h->rc : D2D1::RectF();
+        if (gApp->ui.showHoverTip) {
+          gApp->ui.showHoverTip = false;
+          needPaint = true;
+        }
+        if (!ntip.empty()) SetTimer(hwnd, TIMER_TOOLTIP, 350, nullptr);
+        else KillTimer(hwnd, TIMER_TOOLTIP);
+      }
+      if (needPaint) InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
 
     case WM_MOUSELEAVE: {
       if (!gApp) return 0;
       gApp->trackingMouseLeave = false;
-      if (!gApp->ui.hoverId.empty()) {
-        gApp->ui.hoverId.clear();
-        InvalidateRect(hwnd, nullptr, FALSE);
-      }
+      KillTimer(hwnd, TIMER_TOOLTIP);
+      bool needPaint = !gApp->ui.hoverId.empty() || gApp->ui.showHoverTip;
+      gApp->ui.hoverId.clear();
+      gApp->ui.hoverTip.clear();
+      gApp->ui.showHoverTip = false;
+      if (needPaint) InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
 
     case WM_SETCURSOR: {
       if (gApp && LOWORD(lp) == HTCLIENT) {
-        SetCursor(LoadCursorW(nullptr, gApp->ui.hoverId.empty() ? IDC_ARROW : IDC_HAND));
+        bool clickable = !gApp->ui.hoverId.empty() && gApp->ui.hoverId.rfind("tip_", 0) != 0;
+        SetCursor(LoadCursorW(nullptr, clickable ? IDC_HAND : IDC_ARROW));
         return TRUE;
       }
       break;
@@ -609,6 +693,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONDOWN: {
       if (!gApp) return 0;
+      KillTimer(hwnd, TIMER_TOOLTIP);
+      gApp->ui.hoverTip.clear();
+      gApp->ui.showHoverTip = false;
       SetFocus(hwnd);
       float scale = gApp->ui.getDpi() / 96.f;
       float dipX = GET_X_LPARAM(lp) / scale;
@@ -619,6 +706,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEWHEEL: {
       if (!gApp) return 0;
+      KillTimer(hwnd, TIMER_TOOLTIP);
+      gApp->ui.hoverTip.clear();
+      gApp->ui.showHoverTip = false;
       short delta = GET_WHEEL_DELTA_WPARAM(wp);
       RECT rc{};
       GetClientRect(hwnd, &rc);
@@ -650,6 +740,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       UINT vk = (UINT)wp;
       if (gApp->ui.recordingHotkey) {
         if (vk == VK_ESCAPE) {
+          KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
           gApp->ui.recordingHotkey = false;
           gApp->ui.recPendingMod.clear();
           InvalidateRect(hwnd, nullptr, FALSE);
@@ -657,15 +748,24 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         int mk = modKindFromVk(vk);
         if (mk >= 1 && mk <= 3) {
+          KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
+          std::string mname = modNameFromKind(mk);
+          if (!gApp->ui.recPendingMod.empty() && gApp->ui.recPendingMod != mname) {
+            gApp->ui.recPendingMod.clear();
+          }
           if (gApp->recModDown != mk) {
             gApp->recModDown = mk;
             gApp->recModDirty = false;
           }
           return 0;
         }
-        if (mk == 4) return 0;
+        if (mk == 4) {
+          KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
+          return 0;
+        }
 
         // Non-modifier key pressed -> build combo string
+        KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
         gApp->recModDirty = true;
         std::string keyName = vkToKeyName(vk);
         if (!keyName.empty()) {
@@ -689,9 +789,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
 
       if (vk == VK_ESCAPE) {
-        if (gApp->ui.view != ui::ViewKind::Home) {
-          gApp->ui.setView(ui::ViewKind::Home);
-        } else {
+        if (!gApp->ui.goBack()) {
           hidePanel();
         }
         return 0;
@@ -714,6 +812,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::string mname = modNameFromKind(mk);
             ULONGLONG now = GetTickCount64();
             if (gApp->ui.recPendingMod == mname && (now - gApp->ui.recPendingTick) <= 500) {
+              KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
               std::string combo = mname + "+" + mname;
               gApp->config.hotkey = combo;
               gApp->ui.recordingHotkey = false;
@@ -723,6 +822,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
               gApp->ui.recPendingMod = mname;
               gApp->ui.recPendingTick = now;
+              SetTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT, 500, nullptr);
               InvalidateRect(hwnd, nullptr, FALSE);
             }
           }
@@ -859,18 +959,55 @@ int runSelfTests() {
   }
   emit("[PASS] Permission grant & fs.listDir verified: " + granted.output.message);
 
-  // 3. Test hotkey parser (combos + double-tap)
+  // 3. Test hotkey parser (combos + single-tap + double-tap)
   auto h1 = parseHotkeyString("Alt+Space");
   auto h2 = parseHotkeyString("Ctrl+Ctrl");
   auto h3 = parseHotkeyString("Shift+Shift");
-  if (!h1.valid || h1.isDoubleTap || !h1.reqAlt || h1.mainVk != VK_SPACE ||
-      !h2.valid || !h2.isDoubleTap || h2.doubleMod != 1 ||
-      !h3.valid || !h3.isDoubleTap || h3.doubleMod != 3) {
+  auto h4 = parseHotkeyString("Ctrl");
+  auto h5 = parseHotkeyString("Alt");
+  if (!h1.valid || h1.isSingleTap || h1.isDoubleTap || !h1.reqAlt || h1.mainVk != VK_SPACE ||
+      !h2.valid || !h2.isDoubleTap || h2.tapMod != 1 ||
+      !h3.valid || !h3.isDoubleTap || h3.tapMod != 3 ||
+      !h4.valid || !h4.isSingleTap || h4.isDoubleTap || h4.tapMod != 1 ||
+      !h5.valid || !h5.isSingleTap || h5.isDoubleTap || h5.tapMod != 2) {
     emit("[FAIL] Hotkey parser check failed");
     writeFileUtf8(logPath, log);
     return 1;
   }
-  emit("[PASS] Hotkey parser (combos + double-tap) verified");
+  emit("[PASS] Hotkey parser (combos + single-tap + double-tap) verified");
+
+  // 4. Test Config::save / Config::load round-trip (including hasPos)
+  std::wstring tmpCfg = cacheDir + L"\\test-config.json";
+  Config cOut;
+  cOut.hotkey = "Ctrl";
+  cOut.launchAtStartup = true;
+  cOut.hasPos = true;
+  cOut.panelX = 420;
+  cOut.panelY = 260;
+  cOut.save(tmpCfg);
+  Config cIn = Config::load(tmpCfg);
+  DeleteFileW(tmpCfg.c_str());
+  if (cIn.hotkey != "Ctrl" || !cIn.launchAtStartup || !cIn.hasPos ||
+      cIn.panelX != 420 || cIn.panelY != 260) {
+    emit("[FAIL] Config save/load round-trip failed");
+    writeFileUtf8(logPath, log);
+    return 1;
+  }
+  emit("[PASS] Config save/load round-trip verified");
+
+  // 5. Test execHidden concurrent stdout + >8KB stderr without pipe deadlock
+  sys::ExecResult er = sys::execHidden(
+      "cmd.exe",
+      {"/c", "for /L %i in (1,1,200) do @echo 12345678901234567890123456789012345678901234567890 1>&2 & echo ok"},
+      toUtf8(baseDir));
+  if (er.code != 0 || er.stderrStr.size() < 8000 || er.stdoutStr.find("ok") == std::string::npos) {
+    emit("[FAIL] execHidden dual-pipe test failed: code=" + std::to_string(er.code) +
+         " stderr=" + std::to_string(er.stderrStr.size()));
+    writeFileUtf8(logPath, log);
+    return 1;
+  }
+  emit("[PASS] execHidden dual-pipe non-deadlock verified (stderr=" +
+       std::to_string(er.stderrStr.size()) + "B)");
   emit("[ALL TESTS PASSED]");
   writeFileUtf8(logPath, log);
   return 0;
@@ -888,7 +1025,7 @@ int runSmokeTest(HINSTANCE hInst) {
   app.ui.configPath = baseDir + L"\\config.json";
   app.ui.cacheDir = sys::getCacheDir();
   app.ui.config = &app.config;
-  app.config.load(app.ui.configPath);
+  app.config = Config::load(app.ui.configPath);
   app.ui.refreshTools();
 
   WNDCLASSEXW wc{sizeof(wc)};
@@ -950,7 +1087,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
   app.ui.cacheDir = sys::getCacheDir();
   app.ui.config = &app.config;
 
-  app.config.load(app.ui.configPath);
+  app.config = Config::load(app.ui.configPath);
+  if (!app.config.launchAtStartup && sys::hasStartupShortcut()) {
+    app.config.launchAtStartup = true;
+    app.config.save(app.ui.configPath);
+  }
   sys::syncStartupShortcut(app.config.launchAtStartup);
   updateParsedHotkey();
   app.ui.refreshTools();
@@ -962,6 +1103,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
   };
   app.ui.onHotkeyRecordingChanged = [](bool rec) {
     if (!rec && gApp) {
+      if (gApp->hwnd) KillTimer(gApp->hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
       gApp->recModDown = 0;
       gApp->recModDirty = false;
     }
@@ -1008,10 +1150,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    // Allow Escape/Enter inside child EDIT controls to bubble cleanly
+    // Allow Escape/Ctrl+A/Enter inside child EDIT controls to behave cleanly
     if (msg.message == WM_KEYDOWN && msg.hwnd != hwnd && IsChild(hwnd, msg.hwnd)) {
       if (msg.wParam == VK_ESCAPE) {
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, msg.lParam);
+        continue;
+      }
+      if (msg.wParam == 'A' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+        SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
         continue;
       }
       if (msg.wParam == VK_RETURN && app.ui.view == ui::ViewKind::Form) {

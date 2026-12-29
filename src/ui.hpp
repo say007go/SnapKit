@@ -25,6 +25,9 @@ struct EditFieldCtrl {
 };
 
 inline std::string formatHotkeyDisplay(const std::string &hk) {
+  if (hk == "Ctrl") return "单按 Ctrl";
+  if (hk == "Alt") return "单按 Alt";
+  if (hk == "Shift") return "单按 Shift";
   if (hk == "Ctrl+Ctrl") return "双击 Ctrl";
   if (hk == "Alt+Alt") return "双击 Alt";
   if (hk == "Shift+Shift") return "双击 Shift";
@@ -112,6 +115,8 @@ public:
   std::map<std::string, std::string> formStrVals;
   std::map<std::string, bool> formBoolVals;
   SnapOutput activeResult;
+  SnapOutput prevKvResult;
+  bool hasPrevKvResult = false;
 
   std::string createMode = "local";
   std::string createIdea;
@@ -130,6 +135,9 @@ public:
   float contentHeight = 0.f;
   float lastBodyBottom = 294.f;
   std::string hoverId;
+  std::string hoverTip;
+  D2D1_RECT_F hoverTipRc{};
+  bool showHoverTip = false;
   std::vector<HitItem> hits;
   std::vector<EditFieldCtrl> edits;
   HFONT editFont = nullptr;
@@ -161,6 +169,9 @@ public:
     if (editBgBrush) { DeleteObject(editBgBrush); editBgBrush = nullptr; }
     lastEditDark = isDarkTheme();
     editBgBrush = CreateSolidBrush(lastEditDark ? RGB(36, 36, 36) : RGB(252, 252, 252));
+    for (auto &e : edits) {
+      if (e.hwnd) InvalidateRect(e.hwnd, nullptr, TRUE);
+    }
   }
 
   void showToast(const std::string &msg, bool isErr = false, DWORD ms = 2200) {
@@ -180,16 +191,52 @@ public:
     edits.clear();
   }
 
+  static std::string toCrLf(const std::string &s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\n' && (i == 0 || s[i - 1] != '\r')) out.push_back('\r');
+      out.push_back(s[i]);
+    }
+    return out;
+  }
+
+  static std::string fromCrLf(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+      out.push_back(s[i]);
+    }
+    return out;
+  }
+
   void syncEditsFromControls() {
     for (auto &e : edits) {
       if (!e.hwnd) continue;
       int len = GetWindowTextLengthW(e.hwnd);
       std::wstring w(len, 0);
       if (len > 0) GetWindowTextW(e.hwnd, w.data(), len + 1);
-      std::string v = toUtf8(w);
+      std::string v = e.multiline ? fromCrLf(toUtf8(w)) : toUtf8(w);
       if (view == ViewKind::Form) formStrVals[e.key] = v;
       else if (view == ViewKind::CreatePlugin && e.key == "cp_idea") createIdea = v;
+      else if (view == ViewKind::Result && e.key == "res_text") activeResult.text = v;
     }
+  }
+
+  bool goBack() {
+    if (view == ViewKind::Result && hasPrevKvResult) {
+      activeResult = std::move(prevKvResult);
+      hasPrevKvResult = false;
+      setView(ViewKind::Result);
+      return true;
+    }
+    if (view != ViewKind::Home) {
+      hasPrevKvResult = false;
+      setView(ViewKind::Home);
+      return true;
+    }
+    return false;
   }
 
   void setView(ViewKind v) {
@@ -203,11 +250,28 @@ public:
     view = v;
     scrollY = 0.f;
     hoverId.clear();
+    hoverTip.clear();
+    showHoverTip = false;
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
   }
 
   void refreshTools() {
+    std::string prevFormId = activeFormTool ? activeFormTool->manifest.id : "";
+    activeFormTool = nullptr;
     tools = loadAllTools(toolsDir, cacheDir);
+    if (!prevFormId.empty()) {
+      for (auto &t : tools) {
+        if (t.manifest.id == prevFormId) {
+          activeFormTool = &t;
+          break;
+        }
+      }
+      if (!activeFormTool && view == ViewKind::Form) {
+        clearEdits();
+        view = ViewKind::Home;
+        scrollY = 0.f;
+      }
+    }
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
   }
 
@@ -266,6 +330,7 @@ public:
       sys::pasteTextToWindow(prevHwnd, o.text);
     } else if (o.type == "view_text" || o.type == "view_kv" || o.type == "view_list" ||
                o.type == "view_table") {
+      hasPrevKvResult = false;
       activeResult = o;
       setView(ViewKind::Result);
       if (hwnd) {
@@ -296,7 +361,8 @@ public:
   }
 
   void ensureEditControl(const std::string &key, const std::string &initText,
-                         D2D1_RECT_F dipRc, bool multiline, float scale) {
+                         D2D1_RECT_F dipRc, bool multiline, float scale,
+                         const std::string &placeholder = "") {
     if (!editFont) {
       editFont = CreateFontW(-(int)std::round(13.f * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
@@ -308,19 +374,32 @@ public:
 
     for (auto &e : edits) {
       if (e.key == key && e.hwnd) {
+        bool moved = (std::fabs(e.dipRc.left - dipRc.left) > 0.5f ||
+                      std::fabs(e.dipRc.top - dipRc.top) > 0.5f ||
+                      std::fabs(e.dipRc.right - dipRc.right) > 0.5f ||
+                      std::fabs(e.dipRc.bottom - dipRc.bottom) > 0.5f);
         e.dipRc = dipRc;
-        BOOL visible = (dipRc.bottom > 38.f);
-        ShowWindow(e.hwnd, visible ? SW_SHOW : SW_HIDE);
-        MoveWindow(e.hwnd, px, py, pw, ph, TRUE);
+        BOOL shouldShow = (dipRc.top >= 38.f && dipRc.bottom <= lastBodyBottom) ? TRUE : FALSE;
+        BOOL isVis = IsWindowVisible(e.hwnd);
+        if (shouldShow != isVis) ShowWindow(e.hwnd, shouldShow ? SW_SHOW : SW_HIDE);
+        if (moved) MoveWindow(e.hwnd, px, py, pw, ph, TRUE);
         return;
       }
     }
-    DWORD style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL;
-    if (multiline) style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
-    HWND eh = CreateWindowExW(0, L"EDIT", toWide(initText).c_str(), style, px, py, pw, ph,
+    BOOL initialShow = (dipRc.top >= 38.f && dipRc.bottom <= lastBodyBottom) ? TRUE : FALSE;
+    DWORD style = WS_CHILD | (initialShow ? WS_VISIBLE : 0) | WS_TABSTOP | ES_AUTOHSCROLL;
+    if (multiline) style = WS_CHILD | (initialShow ? WS_VISIBLE : 0) | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
+    // WS_EX_LAYERED + LWA_ALPHA=255 prevents GDI EDIT from zeroing alpha over Win11 Acrylic DWM frame
+    std::wstring initW = toWide(multiline ? toCrLf(initText) : initText);
+    HWND eh = CreateWindowExW(WS_EX_LAYERED, L"EDIT", initW.c_str(), style, px, py, pw, ph,
                               hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (eh) {
+      SetLayeredWindowAttributes(eh, 0, 255, LWA_ALPHA);
       SendMessageW(eh, WM_SETFONT, (WPARAM)editFont, TRUE);
+      if (!multiline && !placeholder.empty()) {
+        std::wstring phW = toWide(placeholder);
+        SendMessageW(eh, EM_SETCUEBANNER, FALSE, (LPARAM)phW.c_str());
+      }
       edits.push_back({key, eh, dipRc, multiline});
       if (edits.size() == 1) SetFocus(eh);
     }
@@ -417,7 +496,7 @@ public:
     } else if (view == ViewKind::Form) {
       paintForm(th, pad, y, cw, scale);
     } else if (view == ViewKind::Result) {
-      paintResult(th, pad, y, cw);
+      paintResult(th, pad, y, cw, scale, bodyBottom);
     } else if (view == ViewKind::Settings) {
       paintSettings(th, pad, y, cw);
     } else if (view == ViewKind::CreatePlugin) {
@@ -465,6 +544,29 @@ public:
                       11.f, 400, 0);
     renderer.drawText(toWide(rightStatus),
                       D2D1::RectF(W - 92.f, bodyBottom, W - 12.f, H), th.textDisabled, 11.f, 400, 2);
+
+    // ---- Hover Tooltip Overlay ----
+    if (showHoverTip && !hoverTip.empty()) {
+      std::wstring tipW = toWide(hoverTip);
+      float maxBoxW = std::max(120.f, W - 20.f);
+      float padX = 8.f, padY = 6.f;
+      bool hasNl = (hoverTip.find('\n') != std::string::npos);
+      float singleW = hasNl ? maxBoxW : renderer.measureTextWidth(tipW, 11.5f, 400);
+      float innerW = std::min(maxBoxW - padX * 2.f, std::max(40.f, singleW + 2.f));
+      float innerH = renderer.measureTextHeight(tipW, innerW, 11.5f, 400);
+      float boxW = innerW + padX * 2.f;
+      float boxH = std::min(H - 20.f, innerH + padY * 2.f);
+      float bx = std::max(10.f, std::min(hoverTipRc.left, W - 10.f - boxW));
+      float by = hoverTipRc.bottom + 4.f;
+      if (by + boxH > H - 8.f) by = hoverTipRc.top - boxH - 4.f;
+      if (by < 8.f) by = 8.f;
+      D2D1_RECT_F trc = D2D1::RectF(bx, by, bx + boxW, by + boxH);
+      renderer.fillRR(trc, 6.f, th.surfaceToast);
+      renderer.drawRR(trc, 6.f, th.strokeElevation, 1.f);
+      renderer.drawText(tipW, D2D1::RectF(trc.left + padX, trc.top + padY,
+                                          trc.right - padX, trc.bottom - padY),
+                        th.textPrimary, 11.5f, 400, 0, true);
+    }
 
     // ---- Toast (floats above fixed footer) ----
     if (!toastMsg.empty() && GetTickCount64() < toastUntil) {
@@ -601,11 +703,11 @@ public:
         y += 22.f;
         float btnW = 58.f;
         D2D1_RECT_F boxRc = D2D1::RectF(x, y, x + cw - btnW - 6.f, y + 32.f);
-        renderer.fillRR(boxRc, 4.f, th.surfaceInput);
+        renderer.fillRR(boxRc, 4.f, th.dark ? d2d::rgba(36, 36, 36, 0.96f) : d2d::rgba(252, 252, 252, 0.98f));
         renderer.drawRR(boxRc, 4.f, th.strokeStrong, 1.f);
         ensureEditControl(f.key, formStrVals[f.key],
                           D2D1::RectF(boxRc.left + 6.f, boxRc.top + 6.f, boxRc.right - 6.f, boxRc.bottom - 4.f),
-                          false, scale);
+                          false, scale, f.placeholder);
         paintButton(th, D2D1::RectF(boxRc.right + 6.f, y, x + cw, y + 32.f),
                     "form_pick:" + f.key, "浏览");
         y += 42.f;
@@ -616,11 +718,11 @@ public:
         bool multi = (f.type == "textarea");
         float h = multi ? 76.f : 32.f;
         D2D1_RECT_F boxRc = D2D1::RectF(x, y, x + cw, y + h);
-        renderer.fillRR(boxRc, 4.f, th.surfaceInput);
+        renderer.fillRR(boxRc, 4.f, th.dark ? d2d::rgba(36, 36, 36, 0.96f) : d2d::rgba(252, 252, 252, 0.98f));
         renderer.drawRR(boxRc, 4.f, th.strokeStrong, 1.f);
         ensureEditControl(f.key, formStrVals[f.key],
                           D2D1::RectF(boxRc.left + 6.f, boxRc.top + 6.f, boxRc.right - 6.f, boxRc.bottom - 5.f),
-                          multi, scale);
+                          multi, scale, f.placeholder);
         y += h + 10.f;
       }
     }
@@ -630,7 +732,7 @@ public:
     y += 40.f;
   }
 
-  void paintResult(const d2d::Theme &th, float x, float &y, float cw) {
+  void paintResult(const d2d::Theme &th, float x, float &y, float cw, float scale, float bodyBottom) {
     if (activeResult.type == "view_kv") {
       if (!activeResult.swatch.empty()) {
         D2D1_RECT_F sw = D2D1::RectF(x, y, x + cw, y + 40.f);
@@ -644,6 +746,12 @@ public:
       renderer.fillRR(cardRc, 6.f, th.surfaceCard);
       renderer.drawRR(cardRc, 6.f, th.strokeSubtle, 1.f);
 
+      float maxLblW = 72.f;
+      for (auto &it : activeResult.kvItems) {
+        maxLblW = std::max(maxLblW, renderer.measureTextWidth(toWide(it.label), 12.f, 400) + 6.f);
+      }
+      float labelW = std::min(maxLblW, std::max(72.f, cw * 0.45f));
+
       for (size_t i = 0; i < activeResult.kvItems.size(); ++i) {
         auto &it = activeResult.kvItems[i];
         float ry = y + i * rowH;
@@ -651,11 +759,22 @@ public:
           renderer.brush->SetColor(th.strokeSubtle);
           renderer.rt->DrawLine(D2D1::Point2F(x, ry), D2D1::Point2F(x + cw, ry), renderer.brush, 1.f);
         }
-        renderer.drawText(toWide(it.label), D2D1::RectF(x + 12.f, ry, x + 84.f, ry + rowH),
-                          th.textSecondary, 12.f, 400);
+        D2D1_RECT_F lblRc = D2D1::RectF(x + 12.f, ry, x + 12.f + labelW, ry + rowH);
+        renderer.drawText(toWide(it.label), lblRc, th.textSecondary, 12.f, 400);
+        if (renderer.measureTextWidth(toWide(it.label), 12.f, 400) > labelW - 2.f) {
+          hits.push_back({lblRc, "tip_kv_l:" + std::to_string(i), it.label, false, false});
+        }
         float valRight = it.copyable ? (x + cw - 38.f) : (x + cw - 12.f);
-        renderer.drawText(toWide(it.value), D2D1::RectF(x + 86.f, ry, valRight, ry + rowH),
-                          th.textPrimary, 12.f, 400, 2, false, true);
+        D2D1_RECT_F valRc = D2D1::RectF(x + 20.f + labelW, ry, valRight, ry + rowH);
+        std::string ehid = "res_kv_edit:" + std::to_string(i);
+        bool truncOrMulti = (it.value.find('\n') != std::string::npos ||
+                             renderer.measureTextWidth(toWide(it.value), 12.f, 400, true) > (valRc.right - valRc.left - 2.f));
+        hits.push_back({valRc, ehid, truncOrMulti ? it.value : "点击自由编辑", false, false});
+        if (hoverId == ehid) {
+          renderer.fillRR(D2D1::RectF(valRc.left - 4.f, ry + 4.f, valRc.right + 2.f, ry + rowH - 4.f),
+                          4.f, th.surfaceCardHover);
+        }
+        renderer.drawText(toWide(it.value), valRc, th.textPrimary, 12.f, 400, 2, false, true);
         if (it.copyable) {
           D2D1_RECT_F brc = D2D1::RectF(x + cw - 34.f, ry + 6.f, x + cw - 6.f, ry + 34.f);
           std::string hid = "res_kv_copy:" + std::to_string(i);
@@ -667,13 +786,13 @@ public:
       }
       y += cardH + 12.f;
     } else if (activeResult.type == "view_text") {
-      float boxH = 180.f;
+      float boxH = std::max(140.f, bodyBottom - y - 52.f);
       D2D1_RECT_F brc = D2D1::RectF(x, y, x + cw, y + boxH);
-      renderer.fillRR(brc, 6.f, th.surfaceCard);
-      renderer.drawRR(brc, 6.f, th.strokeSubtle, 1.f);
-      renderer.drawText(toWide(activeResult.text),
-                        D2D1::RectF(brc.left + 10.f, brc.top + 8.f, brc.right - 10.f, brc.bottom - 8.f),
-                        th.textPrimary, 12.f, 400, 0, true, activeResult.monospace);
+      renderer.fillRR(brc, 6.f, th.dark ? d2d::rgba(36, 36, 36, 0.96f) : d2d::rgba(252, 252, 252, 0.98f));
+      renderer.drawRR(brc, 6.f, th.strokeStrong, 1.f);
+      ensureEditControl("res_text", activeResult.text,
+                        D2D1::RectF(brc.left + 6.f, brc.top + 6.f, brc.right - 6.f, brc.bottom - 5.f),
+                        true, scale);
       y += boxH + 10.f;
       paintButton(th, D2D1::RectF(x + cw - 84.f, y, x + cw, y + 32.f), "res_copy_text", "复制全部", true);
       y += 40.f;
@@ -789,7 +908,7 @@ public:
     renderer.drawRR(D2D1::RectF(x, y, x + cw, y + g1h), 6.f, th.strokeSubtle, 1.f);
 
     std::string hkTxt = recordingHotkey
-                            ? (!recPendingMod.empty() ? ("再按 " + recPendingMod + " 双击") : "按下快捷键...")
+                            ? (!recPendingMod.empty() ? ("单按 " + recPendingMod + " / 再按双击") : "按下快捷键...")
                             : formatHotkeyDisplay(config->hotkey);
     paintSettingRowSelect(th, x, y, cw, "全局快捷键", hkTxt, "set_hotkey", true, recordingHotkey, false);
     y += 44.f;
@@ -958,7 +1077,7 @@ public:
     if (!h || h->disabled) return;
     std::string id = h->id;
 
-    if (id == "hdr_back" || id == "form_back") { setView(ViewKind::Home); return; }
+    if (id == "hdr_back" || id == "form_back") { goBack(); return; }
     if (id == "hdr_close") { if (onHidePanel) onHidePanel(); return; }
     if (id == "footer_proc" && !context.appName.empty()) {
       sys::clipboardWrite(context.appName);
@@ -1045,7 +1164,23 @@ public:
       }
       return;
     }
+    if (id.rfind("res_kv_edit:", 0) == 0) {
+      size_t idx = (size_t)std::atoi(id.substr(12).c_str());
+      if (idx < activeResult.kvItems.size()) {
+        prevKvResult = activeResult;
+        hasPrevKvResult = true;
+        SnapOutput ed;
+        ed.type = "view_text";
+        ed.title = prevKvResult.kvItems[idx].label;
+        ed.text = prevKvResult.kvItems[idx].value;
+        ed.monospace = true;
+        activeResult = std::move(ed);
+        setView(ViewKind::Result);
+      }
+      return;
+    }
     if (id == "res_copy_text") {
+      syncEditsFromControls();
       sys::clipboardWrite(activeResult.text);
       showToast("已复制到剪贴板");
       return;

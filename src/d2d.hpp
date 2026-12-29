@@ -272,6 +272,22 @@ public:
     return std::ceil(m.height);
   }
 
+  float measureTextWidth(const std::wstring &txt, float px = 12.f, int weight = 400,
+                         bool mono = false) {
+    if (!dw || txt.empty()) return 0.f;
+    const wchar_t *fam = mono ? L"Consolas" : L"Microsoft YaHei UI";
+    auto *fmt = getFormat(fam, px, weight, 0, false);
+    if (!fmt) return 0.f;
+    IDWriteTextLayout *layout = nullptr;
+    if (FAILED(dw->CreateTextLayout(txt.c_str(), (UINT32)txt.size(), fmt, 4096.f, 100.f, &layout)) ||
+        !layout)
+      return 0.f;
+    DWRITE_TEXT_METRICS m{};
+    layout->GetMetrics(&m);
+    layout->Release();
+    return std::ceil(m.widthIncludingTrailingWhitespace);
+  }
+
   void drawText(const std::wstring &txt, D2D1_RECT_F rc, D2D1_COLOR_F col, float px = 12.5f,
                 int weight = 400, int align = 0, bool wrap = false, bool mono = false) {
     const wchar_t *fam = mono ? L"Consolas" : L"Microsoft YaHei UI";

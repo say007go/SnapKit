@@ -1,0 +1,11 @@
+{
+  "id": "swap-filenames",
+  "name": "互换文件名",
+  "description": "互换选中的两个文件主名（保留后缀）或两个文件夹名称",
+  "icon": "arrow-sync",
+  "category": "文件",
+  "apps": ["explorer.exe"],
+  "require": ["files"],
+  "mode": "action",
+  "permissions": ["fs", "explorer"]
+}
