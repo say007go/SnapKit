@@ -73,9 +73,16 @@ inline Theme makeTheme(bool dark) {
 }
 
 inline D2D1_COLOR_F parseHexColor(const std::string &hex, D2D1_COLOR_F fallback) {
-  std::string s = hex;
+  std::string s = trim(hex);
   if (!s.empty() && s[0] == '#') s.erase(0, 1);
+  if (s.size() == 3) {
+    s = {s[0], s[0], s[1], s[1], s[2], s[2]};
+  }
   if (s.size() != 6) return fallback;
+  for (char c : s) {
+    bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!isHex) return fallback;
+  }
   unsigned int v = 0;
   if (std::sscanf(s.c_str(), "%x", &v) != 1) return fallback;
   return rgba((uint8_t)((v >> 16) & 0xFF), (uint8_t)((v >> 8) & 0xFF), (uint8_t)(v & 0xFF), 1.f);

@@ -12,14 +12,27 @@ namespace sk::js {
 struct RuntimeHostCallbacks {
   HWND prevHwnd = nullptr;
   std::function<void()> beforePickColor;
-  std::function<void()> afterPickColor;
+  std::function<void(bool)> afterPickColor;
   std::function<void()> hidePanel;
 };
 
 struct ExecEnv {
   const Tool *tool = nullptr;
   RuntimeHostCallbacks cb;
+  ULONGLONG cpuDeadline = 0;
+  bool timeoutPaused = false;
+  bool timedOut = false;
 };
+
+inline int jsInterruptHandler(JSRuntime *, void *opaque) {
+  auto *env = (ExecEnv *)opaque;
+  if (!env || env->timeoutPaused) return 0;
+  if (env->cpuDeadline != 0 && GetTickCount64() > env->cpuDeadline) {
+    env->timedOut = true;
+    return 1;
+  }
+  return 0;
+}
 
 inline std::string jsToString(JSContext *ctx, JSValueConst val) {
   if (JS_IsUndefined(val) || JS_IsNull(val)) return {};
@@ -205,9 +218,12 @@ inline JSValue api_pickColor(JSContext *ctx, JSValueConst, int, JSValueConst *) 
   JSValue err;
   if (!checkPerm(ctx, "color", err)) return err;
   auto *env = (ExecEnv *)JS_GetContextOpaque(ctx);
+  env->timeoutPaused = true;
   if (env->cb.beforePickColor) env->cb.beforePickColor();
   sys::PickedColor pc = sys::pickScreenColor();
-  if (env->cb.afterPickColor) env->cb.afterPickColor();
+  if (env->cb.afterPickColor) env->cb.afterPickColor(pc.ok);
+  env->cpuDeadline = GetTickCount64() + 15000;
+  env->timeoutPaused = false;
   if (!pc.ok) return makeResolvedPromise(ctx, JS_NULL);
   JSValue o = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, o, "hex", JS_NewString(ctx, pc.hex.c_str()));
@@ -238,7 +254,13 @@ inline JSValue api_exec(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     cwd = jsToString(ctx, cw);
     JS_FreeValue(ctx, cw);
   }
+  auto *env = (ExecEnv *)JS_GetContextOpaque(ctx);
+  if (env) env->timeoutPaused = true;
   sys::ExecResult r = sys::execHidden(cmd, args, cwd);
+  if (env) {
+    env->cpuDeadline = GetTickCount64() + 15000;
+    env->timeoutPaused = false;
+  }
   JSValue o = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, o, "code", JS_NewInt32(ctx, r.code));
   JS_SetPropertyStr(ctx, o, "stdout", JS_NewStringLen(ctx, r.stdoutStr.data(), r.stdoutStr.size()));
@@ -318,7 +340,13 @@ inline JSValue api_http_fetch(JSContext *ctx, JSValueConst, int argc, JSValueCon
     }
     JS_FreeValue(ctx, h);
   }
+  auto *env = (ExecEnv *)JS_GetContextOpaque(ctx);
+  if (env) env->timeoutPaused = true;
   sys::HttpResult r = sys::httpFetch(url, method, body, headers);
+  if (env) {
+    env->cpuDeadline = GetTickCount64() + 15000;
+    env->timeoutPaused = false;
+  }
   if (!r.error.empty()) return makeRejectedPromise(ctx, r.error);
   JSValue resp = JS_NewObject(ctx);
   JS_SetPropertyStr(ctx, resp, "ok", JS_NewBool(ctx, r.ok));
@@ -551,8 +579,9 @@ inline SnapResult executePlugin(const Tool &tool, const SnapContext &sc,
   JS_SetModuleLoaderFunc(rt, nullptr, pluginModuleLoader, (void *)&tool.code);
 
   JSContext *ctx = JS_NewContext(rt);
-  ExecEnv env{&tool, cb};
+  ExecEnv env{&tool, cb, GetTickCount64() + 15000, false, false};
   JS_SetContextOpaque(ctx, &env);
+  JS_SetInterruptHandler(rt, jsInterruptHandler, &env);
 
   JSValue global = JS_GetGlobalObject(ctx);
   JS_SetPropertyStr(ctx, global, "__sk_context", buildContextObject(ctx, sc));
@@ -587,25 +616,30 @@ inline SnapResult executePlugin(const Tool &tool, const SnapContext &sc,
                             JS_EVAL_TYPE_MODULE);
   if (JS_IsException(evalRes)) {
     result.ok = false;
-    result.message = jsExceptionString(ctx);
+    result.message = env.timedOut ? "插件执行超时（可能存在死循环）" : jsExceptionString(ctx);
   } else {
     JS_FreeValue(ctx, evalRes);
     JSContext *pctx = nullptr;
     int guard = 0;
     while (JS_ExecutePendingJob(rt, &pctx) > 0 && ++guard < 10000) {}
 
-    JSValue g = JS_GetGlobalObject(ctx);
-    JSValue errV = JS_GetPropertyStr(ctx, g, "__sk_err");
-    JSValue resV = JS_GetPropertyStr(ctx, g, "__sk_res");
-    if (!JS_IsNull(errV) && !JS_IsUndefined(errV)) {
+    if (env.timedOut) {
       result.ok = false;
-      result.message = jsToString(ctx, errV);
+      result.message = "插件执行超时（可能存在死循环）";
     } else {
-      result = parseSnapResult(ctx, resV);
+      JSValue g = JS_GetGlobalObject(ctx);
+      JSValue errV = JS_GetPropertyStr(ctx, g, "__sk_err");
+      JSValue resV = JS_GetPropertyStr(ctx, g, "__sk_res");
+      if (!JS_IsNull(errV) && !JS_IsUndefined(errV)) {
+        result.ok = false;
+        result.message = jsToString(ctx, errV);
+      } else {
+        result = parseSnapResult(ctx, resV);
+      }
+      JS_FreeValue(ctx, errV);
+      JS_FreeValue(ctx, resV);
+      JS_FreeValue(ctx, g);
     }
-    JS_FreeValue(ctx, errV);
-    JS_FreeValue(ctx, resV);
-    JS_FreeValue(ctx, g);
   }
 
   JS_FreeContext(ctx);

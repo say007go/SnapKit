@@ -444,6 +444,10 @@ struct InputField {
   std::string defaultStr;
   bool defaultBool = false;
   bool required = false;
+  bool hasMin = false;
+  double minVal = 0.0;
+  bool hasMax = false;
+  double maxVal = 0.0;
   std::string pathKind = "file"; // file | folder
   std::vector<InputOption> options;
 };
@@ -550,7 +554,8 @@ inline bool isKebabCase(const std::string &s) {
   return !prevDash;
 }
 
-inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::wstring &cacheDir) {
+inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::wstring &cacheDir,
+                                      std::vector<std::string> *outErrors = nullptr) {
   std::vector<Tool> tools;
   std::vector<std::string> errors;
 
@@ -630,6 +635,14 @@ inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::w
           fld.type = f.getStr("type", "text");
           fld.placeholder = f.getStr("placeholder");
           fld.required = f.getBool("required", false);
+          if (auto *mn = f.find("min"); mn && mn->type == Json::Number) {
+            fld.hasMin = true;
+            fld.minVal = mn->num;
+          }
+          if (auto *mx = f.find("max"); mx && mx->type == Json::Number) {
+            fld.hasMax = true;
+            fld.maxVal = mx->num;
+          }
           fld.pathKind = f.getStr("pathKind", "file");
           if (auto *dv = f.find("default")) {
             if (dv->type == Json::Bool) fld.defaultBool = dv->b;
@@ -667,6 +680,7 @@ inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::w
   } else {
     DeleteFileW(logPath.c_str());
   }
+  if (outErrors) *outErrors = errors;
   return tools;
 }
 
@@ -690,7 +704,17 @@ inline std::pair<bool, std::string> checkRequirements(const Tool &t, const SnapC
     if (r == "selection" && ctx.selection.empty()) return {false, "需要先选中文本"};
     if (r == "clipboard" && ctx.clipboard.empty()) return {false, "剪贴板为空"};
     if (r == "files" && ctx.files.empty()) return {false, "需在资源管理器中选中文件"};
-    if (r == "folders" && ctx.files.empty()) return {false, "需在资源管理器中选中文件夹"};
+    if (r == "folders") {
+      bool hasFolder = false;
+      for (const auto &p : ctx.files) {
+        DWORD attr = GetFileAttributesW(toWide(p).c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+          hasFolder = true;
+          break;
+        }
+      }
+      if (!hasFolder) return {false, "需在资源管理器中选中文件夹"};
+    }
     if (r == "explorer_dir" && !ctx.hasExplorerDir) return {false, "仅在资源管理器窗口可用"};
   }
   return {true, ""};

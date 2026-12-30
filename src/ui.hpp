@@ -107,6 +107,7 @@ public:
   std::wstring baseDir, toolsDir, configPath, cacheDir;
 
   std::vector<Tool> tools;
+  std::vector<std::string> lastLoadErrors;
   SnapContext context;
   HWND prevHwnd = nullptr;
 
@@ -135,12 +136,14 @@ public:
   float contentHeight = 0.f;
   float lastBodyBottom = 294.f;
   std::string hoverId;
+  std::string pressedId;
   std::string hoverTip;
   D2D1_RECT_F hoverTipRc{};
   bool showHoverTip = false;
   std::vector<HitItem> hits;
   std::vector<EditFieldCtrl> edits;
   HFONT editFont = nullptr;
+  float editFontDpi = 0.f;
   HBRUSH editBgBrush = nullptr;
   bool lastEditDark = false;
 
@@ -258,7 +261,7 @@ public:
   void refreshTools() {
     std::string prevFormId = activeFormTool ? activeFormTool->manifest.id : "";
     activeFormTool = nullptr;
-    tools = loadAllTools(toolsDir, cacheDir);
+    tools = loadAllTools(toolsDir, cacheDir, &lastLoadErrors);
     if (!prevFormId.empty()) {
       for (auto &t : tools) {
         if (t.manifest.id == prevFormId) {
@@ -296,10 +299,13 @@ public:
     cb.prevHwnd = prevHwnd;
     cb.beforePickColor = [&]() {
       blurPaused = true;
-      if (hwnd) ShowWindow(hwnd, SW_HIDE);
+      if (hwnd && IsWindowVisible(hwnd)) {
+        ShowWindow(hwnd, SW_HIDE);
+        Sleep(60); // Wait for DWM to composite panel away before desktop snapshot
+      }
     };
-    cb.afterPickColor = [&]() {
-      if (hwnd) {
+    cb.afterPickColor = [&](bool picked) {
+      if (hwnd && (picked || pinned)) {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
       }
@@ -350,7 +356,24 @@ public:
       } else if (f.type == "number") {
         std::string v = trim(formStrVals[f.key]);
         if (f.required && v.empty()) { showToast("请填写 " + f.label, true); return; }
-        inputs[f.key] = Json::makeNum(v.empty() ? 0.0 : std::atof(v.c_str()));
+        double num = 0.0;
+        if (!v.empty()) {
+          char *ep = nullptr;
+          num = std::strtod(v.c_str(), &ep);
+          if (ep == v.c_str() || *ep != '\0' || !std::isfinite(num)) {
+            showToast(f.label + " 必须为有效数字", true);
+            return;
+          }
+        }
+        if (f.hasMin && num < f.minVal) {
+          showToast(f.label + " 不能小于 " + Json::makeNum(f.minVal).dump(0), true);
+          return;
+        }
+        if (f.hasMax && num > f.maxVal) {
+          showToast(f.label + " 不能大于 " + Json::makeNum(f.maxVal).dump(0), true);
+          return;
+        }
+        inputs[f.key] = Json::makeNum(num);
       } else {
         std::string v = formStrVals[f.key];
         if (f.required && trim(v).empty()) { showToast("请填写 " + f.label, true); return; }
@@ -363,9 +386,15 @@ public:
   void ensureEditControl(const std::string &key, const std::string &initText,
                          D2D1_RECT_F dipRc, bool multiline, float scale,
                          const std::string &placeholder = "") {
-    if (!editFont) {
+    float curDpi = scale * 96.f;
+    if (!editFont || std::fabs(editFontDpi - curDpi) > 1.f) {
+      if (editFont) DeleteObject(editFont);
       editFont = CreateFontW(-(int)std::round(13.f * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0,
                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+      editFontDpi = curDpi;
+      for (auto &e : edits) {
+        if (e.hwnd) SendMessageW(e.hwnd, WM_SETFONT, (WPARAM)editFont, TRUE);
+      }
     }
     int px = (int)std::round(dipRc.left * scale);
     int py = (int)std::round(dipRc.top * scale);
@@ -1100,7 +1129,13 @@ public:
     }
     if (id == "hdr_reload" || id == "cp_refresh") {
       refreshTools();
-      showToast("插件已刷新", false, 1500);
+      if (!lastLoadErrors.empty()) {
+        showToast("已刷新，但有 " + std::to_string(lastLoadErrors.size()) +
+                      " 个插件加载失败: " + lastLoadErrors[0],
+                  true, 3500);
+      } else {
+        showToast("插件已刷新", false, 1500);
+      }
       return;
     }
 

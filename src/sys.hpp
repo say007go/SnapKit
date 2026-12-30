@@ -251,6 +251,34 @@ inline std::wstring quoteWinArg(const std::wstring &arg) {
   return out;
 }
 
+inline bool isValidUtf8(const std::string &s) {
+  size_t i = 0, n = s.size();
+  while (i < n) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x80) { ++i; continue; }
+    size_t len = 0;
+    if ((c & 0xE0) == 0xC0 && c >= 0xC2) len = 2;
+    else if ((c & 0xF0) == 0xE0) len = 3;
+    else if ((c & 0xF8) == 0xF0 && c <= 0xF4) len = 4;
+    else return false;
+    if (i + len > n) return false;
+    for (size_t k = 1; k < len; ++k) {
+      if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false;
+    }
+    i += len;
+  }
+  return true;
+}
+
+inline std::string ensureUtf8FromConsole(const std::string &raw) {
+  if (raw.empty() || isValidUtf8(raw)) return raw;
+  int wn = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+  if (wn <= 0) return raw;
+  std::wstring w(wn, 0);
+  MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), w.data(), wn);
+  return toUtf8(w);
+}
+
 inline ExecResult execHidden(const std::string &cmd, const std::vector<std::string> &args,
                              const std::string &cwd) {
   ExecResult res;
@@ -335,6 +363,8 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
   CloseHandle(errR);
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
+  res.stdoutStr = ensureUtf8FromConsole(res.stdoutStr);
+  res.stderrStr = ensureUtf8FromConsole(res.stderrStr);
   return res;
 }
 
@@ -367,6 +397,10 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
 
   HINTERNET hSess = WinHttpOpen(L"SnapKit/2.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSess) {
+    hSess = WinHttpOpen(L"SnapKit/2.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  }
   if (!hSess) { r.error = "WinHTTP 初始化失败"; return r; }
   WinHttpSetTimeouts(hSess, 5000, 5000, 10000, 10000);
   HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
@@ -396,8 +430,14 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
                         WINHTTP_HEADER_NAME_BY_INDEX, &st, &stSz, WINHTTP_NO_HEADER_INDEX);
     r.status = (int)st;
     r.ok = (st >= 200 && st < 300);
+    constexpr size_t kMaxHttpBody = 16 * 1024 * 1024;
     DWORD avail = 0;
     while (WinHttpQueryDataAvailable(hReq, &avail) && avail > 0) {
+      if (r.body.size() + avail > kMaxHttpBody) {
+        r.error = "响应内容超过 16MB 限制";
+        r.ok = false;
+        break;
+      }
       std::string chunk(avail, 0);
       DWORD rd = 0;
       if (WinHttpReadData(hReq, chunk.data(), avail, &rd) && rd > 0) {
@@ -407,7 +447,7 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
       }
     }
   } else {
-    r.error = "网络请求失败";
+    r.error = "网络请求失败 (code=" + std::to_string(GetLastError()) + ")";
   }
 
   WinHttpCloseHandle(hReq);
@@ -833,10 +873,33 @@ inline PickedColor colorRefToPicked(COLORREF c) {
 }
 
 struct EyedropperState {
+  bool ready = false;
   bool done = false;
   bool cancelled = false;
   COLORREF color = 0;
-  HWND overlay = nullptr;
+  int vx = 0, vy = 0, vw = 0, vh = 0;
+  POINT curPt{}; // client coords (0..vw-1, 0..vh-1)
+  HDC snapDC = nullptr;
+  HBITMAP snapBmp = nullptr;
+  HGDIOBJ snapOld = nullptr;
+  const uint32_t *pixels = nullptr;
+  HDC bufDC = nullptr;
+  HBITMAP bufBmp = nullptr;
+  HGDIOBJ bufOld = nullptr;
+
+  COLORREF pixelAt(int cx, int cy) const {
+    if (!pixels || vw <= 0 || vh <= 0) return 0;
+    cx = std::max(0, std::min(cx, vw - 1));
+    cy = std::max(0, std::min(cy, vh - 1));
+    uint32_t px = pixels[(size_t)cy * (size_t)vw + (size_t)cx];
+    return RGB((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF);
+  }
+
+  void updateFromScreenPoint(POINT spt) {
+    curPt.x = std::max(0, std::min((int)(spt.x - vx), vw - 1));
+    curPt.y = std::max(0, std::min((int)(spt.y - vy), vh - 1));
+    color = pixelAt(curPt.x, curPt.y);
+  }
 };
 
 inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -848,24 +911,22 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
   }
   if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
   switch (msg) {
+    case WM_ERASEBKGND:
+      return 1;
     case WM_SETCURSOR:
       SetCursor(LoadCursorW(nullptr, IDC_CROSS));
       return TRUE;
     case WM_MOUSEMOVE: {
       POINT pt{};
       GetCursorPos(&pt);
-      HDC sdc = GetDC(nullptr);
-      st->color = GetPixel(sdc, pt.x, pt.y);
-      ReleaseDC(nullptr, sdc);
+      st->updateFromScreenPoint(pt);
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
     case WM_LBUTTONDOWN: {
       POINT pt{};
       GetCursorPos(&pt);
-      HDC sdc = GetDC(nullptr);
-      st->color = GetPixel(sdc, pt.x, pt.y);
-      ReleaseDC(nullptr, sdc);
+      st->updateFromScreenPoint(pt);
       st->done = true;
       st->cancelled = false;
       return 0;
@@ -874,71 +935,177 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
       st->done = true;
       st->cancelled = true;
       return 0;
-    case WM_CAPTURECHANGED:
-      if ((HWND)lp != hwnd) {
-        st->done = true;
-        st->cancelled = true;
-      }
-      return 0;
     case WM_ACTIVATE:
-      if (LOWORD(wp) == WA_INACTIVE) {
+      if (!st->done && st->ready && LOWORD(wp) == WA_INACTIVE) {
         st->done = true;
         st->cancelled = true;
       }
       return 0;
-    case WM_KEYDOWN:
+    case WM_KEYDOWN: {
       if (wp == VK_ESCAPE) {
         st->done = true;
         st->cancelled = true;
+        return 0;
+      }
+      if (wp == VK_RETURN || wp == VK_SPACE) {
+        st->done = true;
+        st->cancelled = false;
+        return 0;
+      }
+      int dx = 0, dy = 0;
+      if (wp == VK_LEFT) dx = -1;
+      else if (wp == VK_RIGHT) dx = 1;
+      else if (wp == VK_UP) dy = -1;
+      else if (wp == VK_DOWN) dy = 1;
+      if (dx != 0 || dy != 0) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        pt.x = std::max(st->vx, std::min((int)pt.x + dx, st->vx + st->vw - 1));
+        pt.y = std::max(st->vy, std::min((int)pt.y + dy, st->vy + st->vh - 1));
+        SetCursorPos(pt.x, pt.y);
+        st->updateFromScreenPoint(pt);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
       }
       return 0;
+    }
     case WM_PAINT: {
       PAINTSTRUCT ps{};
       HDC dc = BeginPaint(hwnd, &ps);
-      RECT rc{};
-      GetClientRect(hwnd, &rc);
-      // Fill with transparent color key (RGB(1,2,3))
-      HBRUSH keyBr = CreateSolidBrush(RGB(1, 2, 3));
-      FillRect(dc, &rc, keyBr);
-      DeleteObject(keyBr);
+      HDC drawDC = st->bufDC ? st->bufDC : dc;
 
-      POINT pt{};
-      GetCursorPos(&pt);
-      ScreenToClient(hwnd, &pt);
-      int bx = pt.x + 20, by = pt.y + 20;
-      if (bx + 116 > rc.right) bx = pt.x - 136;
-      if (by + 44 > rc.bottom) by = pt.y - 64;
+      if (st->snapDC) {
+        BitBlt(drawDC, 0, 0, st->vw, st->vh, st->snapDC, 0, 0, SRCCOPY);
+      }
 
-      // Clean Win11 floating pill preview near cursor
-      HBRUSH bg = CreateSolidBrush(RGB(32, 32, 32));
-      HPEN pen = CreatePen(PS_SOLID, 1, RGB(90, 90, 90));
-      HGDIOBJ ob = SelectObject(dc, bg);
-      HGDIOBJ op = SelectObject(dc, pen);
-      RoundRect(dc, bx, by, bx + 112, by + 36, 10, 10);
-      SelectObject(dc, ob);
-      SelectObject(dc, op);
-      DeleteObject(bg);
-      DeleteObject(pen);
+      // Compute DPI scale for the monitor under cursor
+      POINT spt{st->vx + st->curPt.x, st->vy + st->curPt.y};
+      float scale = std::max(1.0f, (float)GetDpiForWindow(hwnd) / 96.f);
+      auto S = [&](float v) { return std::max(1, (int)std::round(v * scale)); };
 
-      HBRUSH sw = CreateSolidBrush(st->color);
-      RECT swRc{bx + 8, by + 8, bx + 28, by + 28};
-      FillRect(dc, &swRc, sw);
-      DeleteObject(sw);
+      HMONITOR hm = MonitorFromPoint(spt, MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{sizeof(mi)};
+      RECT monRc{0, 0, st->vw, st->vh};
+      if (GetMonitorInfoW(hm, &mi)) {
+        monRc.left = mi.rcMonitor.left - st->vx;
+        monRc.top = mi.rcMonitor.top - st->vy;
+        monRc.right = mi.rcMonitor.right - st->vx;
+        monRc.bottom = mi.rcMonitor.bottom - st->vy;
+      }
 
-      char hexBuf[16];
-      std::snprintf(hexBuf, sizeof(hexBuf), "#%02X%02X%02X", GetRValue(st->color),
-                    GetGValue(st->color), GetBValue(st->color));
+      // Magnifier card layout (11x11 pixel grid + color swatch + HEX/RGB)
+      constexpr int kGrid = 11;
+      constexpr int kHalf = kGrid / 2;
+      int cell = S(11.f);
+      int gridPx = cell * kGrid;
+      int pad = S(8.f);
+      int infoH = S(34.f);
+      int cardW = gridPx + pad * 2;
+      int cardH = gridPx + pad * 3 + infoH;
+      int offset = S(20.f);
+
+      int bx = st->curPt.x + offset;
+      int by = st->curPt.y + offset;
+      if (bx + cardW > monRc.right - S(8.f)) bx = st->curPt.x - offset - cardW;
+      if (by + cardH > monRc.bottom - S(8.f)) by = st->curPt.y - offset - cardH;
+      bx = std::max<int>(monRc.left + S(4.f), std::min<int>(bx, monRc.right - cardW - S(4.f)));
+      by = std::max<int>(monRc.top + S(4.f), std::min<int>(by, monRc.bottom - cardH - S(4.f)));
+
+      // Card container
+      HBRUSH cardBg = CreateSolidBrush(RGB(28, 28, 28));
+      HPEN cardPen = CreatePen(PS_SOLID, S(1.f), RGB(96, 96, 96));
+      HGDIOBJ ob = SelectObject(drawDC, cardBg);
+      HGDIOBJ op = SelectObject(drawDC, cardPen);
+      int rad = S(8.f);
+      RoundRect(drawDC, bx, by, bx + cardW, by + cardH, rad, rad);
+      SelectObject(drawDC, ob);
+      SelectObject(drawDC, op);
+      DeleteObject(cardBg);
+      DeleteObject(cardPen);
+
+      // 11x11 pixel magnifier
+      int gx0 = bx + pad;
+      int gy0 = by + pad;
+      for (int gy = 0; gy < kGrid; ++gy) {
+        int sy = st->curPt.y + (gy - kHalf);
+        for (int gx = 0; gx < kGrid; ++gx) {
+          int sx = st->curPt.x + (gx - kHalf);
+          COLORREF c = (sx >= 0 && sx < st->vw && sy >= 0 && sy < st->vh)
+                           ? st->pixelAt(sx, sy)
+                           : RGB(20, 20, 20);
+          HBRUSH pb = CreateSolidBrush(c);
+          RECT pr{gx0 + gx * cell, gy0 + gy * cell, gx0 + (gx + 1) * cell, gy0 + (gy + 1) * cell};
+          FillRect(drawDC, &pr, pb);
+          DeleteObject(pb);
+        }
+      }
+
+      // Subtle grid lines
+      HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(60, 60, 60));
+      HGDIOBJ ogp = SelectObject(drawDC, gridPen);
+      for (int i = 0; i <= kGrid; ++i) {
+        MoveToEx(drawDC, gx0 + i * cell, gy0, nullptr);
+        LineTo(drawDC, gx0 + i * cell, gy0 + gridPx);
+        MoveToEx(drawDC, gx0, gy0 + i * cell, nullptr);
+        LineTo(drawDC, gx0 + gridPx, gy0 + i * cell);
+      }
+      SelectObject(drawDC, ogp);
+      DeleteObject(gridPen);
+
+      // Center pixel highlight (outer dark + inner white)
+      RECT cRc{gx0 + kHalf * cell, gy0 + kHalf * cell, gx0 + (kHalf + 1) * cell + 1,
+               gy0 + (kHalf + 1) * cell + 1};
+      HBRUSH blkBr = CreateSolidBrush(RGB(0, 0, 0));
+      HBRUSH whtBr = CreateSolidBrush(RGB(255, 255, 255));
+      FrameRect(drawDC, &cRc, blkBr);
+      InflateRect(&cRc, -1, -1);
+      FrameRect(drawDC, &cRc, whtBr);
+      DeleteObject(blkBr);
+      DeleteObject(whtBr);
+
+      // Bottom info bar: swatch with border + HEX & RGB
+      int iy = gy0 + gridPx + pad;
+      int swSz = S(26.f);
+      RECT swRc{gx0, iy + (infoH - swSz) / 2, gx0 + swSz, iy + (infoH - swSz) / 2 + swSz};
+      HBRUSH swBr = CreateSolidBrush(st->color);
+      FillRect(drawDC, &swRc, swBr);
+      DeleteObject(swBr);
+      HBRUSH swBorder = CreateSolidBrush(RGB(140, 140, 140));
+      FrameRect(drawDC, &swRc, swBorder);
+      DeleteObject(swBorder);
+
+      int r = GetRValue(st->color), g = GetGValue(st->color), b = GetBValue(st->color);
+      char hexBuf[16], rgbBuf[32];
+      std::snprintf(hexBuf, sizeof(hexBuf), "#%02X%02X%02X", r, g, b);
+      std::snprintf(rgbBuf, sizeof(rgbBuf), "%d, %d, %d", r, g, b);
+
+      SetBkMode(drawDC, TRANSPARENT);
+      int txX = swRc.right + S(8.f);
+      int txR = bx + cardW - pad;
+
+      HFONT fHex = CreateFontW(-S(13.f), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                               CLEARTYPE_QUALITY, 0, L"Consolas");
+      HGDIOBJ of = SelectObject(drawDC, fHex);
+      SetTextColor(drawDC, RGB(248, 248, 248));
+      RECT hexRc{txX, iy, txR, iy + S(18.f)};
       std::wstring whex = toWide(hexBuf);
-      SetBkMode(dc, TRANSPARENT);
-      SetTextColor(dc, RGB(245, 245, 245));
-      HFONT f = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                            CLEARTYPE_QUALITY, 0, L"Consolas");
-      HGDIOBJ of = SelectObject(dc, f);
-      RECT txRc{bx + 36, by + 8, bx + 108, by + 28};
-      DrawTextW(dc, whex.c_str(), -1, &txRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-      SelectObject(dc, of);
-      DeleteObject(f);
+      DrawTextW(drawDC, whex.c_str(), -1, &hexRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+      SelectObject(drawDC, of);
+      DeleteObject(fHex);
 
+      HFONT fRgb = CreateFontW(-S(10.5f), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                               CLEARTYPE_QUALITY, 0, L"Consolas");
+      of = SelectObject(drawDC, fRgb);
+      SetTextColor(drawDC, RGB(180, 180, 180));
+      RECT rgbRc{txX, iy + S(17.f), txR, iy + infoH};
+      std::wstring wrgb = toWide(rgbBuf);
+      DrawTextW(drawDC, wrgb.c_str(), -1, &rgbRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+      SelectObject(drawDC, of);
+      DeleteObject(fRgb);
+
+      if (st->bufDC) {
+        BitBlt(dc, 0, 0, st->vw, st->vh, st->bufDC, 0, 0, SRCCOPY);
+      }
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -959,19 +1126,68 @@ inline PickedColor pickScreenColor() {
   }
 
   EyedropperState st{};
-  int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-  int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-  int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-  int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  st.vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  st.vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  st.vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  st.vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (st.vw <= 0 || st.vh <= 0) return {};
 
-  HWND ov = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
-                            L"SnapKitEyedropper", L"", WS_POPUP, vx, vy, vw, vh,
-                            nullptr, nullptr, GetModuleHandleW(nullptr), &st);
-  if (!ov) return {};
-  SetLayeredWindowAttributes(ov, RGB(1, 2, 3), 255, LWA_COLORKEY);
-  ShowWindow(ov, SW_SHOW);
+  // Capture entire virtual desktop into a 32-bit top-down DIBSection
+  HDC screenDC = GetDC(nullptr);
+  if (!screenDC) return {};
+
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = st.vw;
+  bmi.bmiHeader.biHeight = -st.vh; // top-down
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  void *dibBits = nullptr;
+  st.snapDC = CreateCompatibleDC(screenDC);
+  st.snapBmp = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+  if (!st.snapDC || !st.snapBmp || !dibBits) {
+    if (st.snapBmp) DeleteObject(st.snapBmp);
+    if (st.snapDC) DeleteDC(st.snapDC);
+    ReleaseDC(nullptr, screenDC);
+    return {};
+  }
+  st.snapOld = SelectObject(st.snapDC, st.snapBmp);
+  st.pixels = (const uint32_t *)dibBits;
+  BitBlt(st.snapDC, 0, 0, st.vw, st.vh, screenDC, st.vx, st.vy, SRCCOPY | CAPTUREBLT);
+
+  st.bufDC = CreateCompatibleDC(screenDC);
+  st.bufBmp = CreateCompatibleBitmap(screenDC, st.vw, st.vh);
+  if (st.bufDC && st.bufBmp) {
+    st.bufOld = SelectObject(st.bufDC, st.bufBmp);
+  }
+  ReleaseDC(nullptr, screenDC);
+
+  POINT initPt{};
+  GetCursorPos(&initPt);
+  st.updateFromScreenPoint(initPt);
+
+  // Opaque topmost full-virtual-screen window showing the frozen desktop snapshot:
+  // zero click-through, zero flicker, instant O(1) pixel reads across multi-monitor setups.
+  HWND ov = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"SnapKitEyedropper", L"", WS_POPUP,
+                            st.vx, st.vy, st.vw, st.vh, nullptr, nullptr, GetModuleHandleW(nullptr),
+                            &st);
+  if (!ov) {
+    if (st.bufDC) { if (st.bufOld) SelectObject(st.bufDC, st.bufOld); DeleteDC(st.bufDC); }
+    if (st.bufBmp) DeleteObject(st.bufBmp);
+    SelectObject(st.snapDC, st.snapOld);
+    DeleteObject(st.snapBmp);
+    DeleteDC(st.snapDC);
+    return {};
+  }
+
+  SetWindowPos(ov, HWND_TOPMOST, st.vx, st.vy, st.vw, st.vh, SWP_SHOWWINDOW);
+  BringWindowToTop(ov);
   SetForegroundWindow(ov);
-  SetCapture(ov);
+  SetFocus(ov);
+  UpdateWindow(ov);
+  st.ready = true;
 
   MSG msg{};
   while (!st.done) {
@@ -985,10 +1201,21 @@ inline PickedColor pickScreenColor() {
     DispatchMessageW(&msg);
   }
 
-  ReleaseCapture();
+  bool finalCancelled = st.cancelled;
+  COLORREF finalColor = st.color;
+  SetWindowLongPtrW(ov, GWLP_USERDATA, 0);
   DestroyWindow(ov);
-  if (st.cancelled) return {};
-  return colorRefToPicked(st.color);
+  if (st.bufDC) {
+    if (st.bufOld) SelectObject(st.bufDC, st.bufOld);
+    DeleteDC(st.bufDC);
+  }
+  if (st.bufBmp) DeleteObject(st.bufBmp);
+  SelectObject(st.snapDC, st.snapOld);
+  DeleteObject(st.snapBmp);
+  DeleteDC(st.snapDC);
+
+  if (finalCancelled) return {};
+  return colorRefToPicked(finalColor);
 }
 
 // ============================================================================
@@ -1010,27 +1237,82 @@ inline void pasteTextToWindow(HWND targetHwnd, const std::string &text) {
   sendCtrlV();
 }
 
-inline void sendShortcutToWindow(HWND targetHwnd, const std::string &shortcut) {
-  if (targetHwnd && IsWindow(targetHwnd)) SetForegroundWindow(targetHwnd);
-  Sleep(35);
-  std::vector<WORD> mods;
-  WORD mainVk = 0;
+inline WORD parseShortcutKeyToken(const std::string &tokRaw) {
+  std::string t = toLower(trim(tokRaw));
+  if (t.size() >= 2 && t.front() == '{' && t.back() == '}') t = t.substr(1, t.size() - 2);
+  if (t.empty()) return 0;
+  if (t == "enter" || t == "return") return VK_RETURN;
+  if (t == "tab") return VK_TAB;
+  if (t == "esc" || t == "escape") return VK_ESCAPE;
+  if (t == "space") return VK_SPACE;
+  if (t == "backspace" || t == "bs") return VK_BACK;
+  if (t == "delete" || t == "del") return VK_DELETE;
+  if (t == "insert" || t == "ins") return VK_INSERT;
+  if (t == "home") return VK_HOME;
+  if (t == "end") return VK_END;
+  if (t == "pageup" || t == "pgup") return VK_PRIOR;
+  if (t == "pagedown" || t == "pgdn") return VK_NEXT;
+  if (t == "up") return VK_UP;
+  if (t == "down") return VK_DOWN;
+  if (t == "left") return VK_LEFT;
+  if (t == "right") return VK_RIGHT;
+  if (t.size() >= 2 && t[0] == 'f') {
+    int fn = std::atoi(t.c_str() + 1);
+    if (fn >= 1 && fn <= 12) return (WORD)(VK_F1 + fn - 1);
+  }
+  if (t.size() == 1) {
+    SHORT vk = VkKeyScanA(t[0]);
+    if (vk != -1) return (WORD)(vk & 0xFF);
+  }
+  return 0;
+}
+
+inline bool parseShortcutSpec(const std::string &shortcut, std::vector<WORD> &mods, WORD &mainVk) {
+  mods.clear();
+  mainVk = 0;
+  std::string s = trim(shortcut);
+  if (s.empty()) return false;
+
+  // Support human-readable "Ctrl+Shift+V" / "Alt+F4" / "Enter" syntax
+  bool hasHumanMod = (s.find('+') != std::string::npos && s[0] != '+');
+  if (hasHumanMod) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+      size_t plus = s.find('+', pos);
+      std::string part = (plus == std::string::npos) ? s.substr(pos) : s.substr(pos, plus - pos);
+      std::string pl = toLower(trim(part));
+      if (pl == "ctrl" || pl == "control") mods.push_back(VK_CONTROL);
+      else if (pl == "alt") mods.push_back(VK_MENU);
+      else if (pl == "shift") mods.push_back(VK_SHIFT);
+      else if (pl == "win" || pl == "super" || pl == "meta") mods.push_back(VK_LWIN);
+      else mainVk = parseShortcutKeyToken(pl);
+      if (plus == std::string::npos) break;
+      pos = plus + 1;
+    }
+    if (mainVk != 0) return true;
+    mods.clear();
+  }
+
+  // Fallback: AutoHotkey-like "^+v", "!{f4}", "{enter}"
   size_t i = 0;
-  while (i < shortcut.size()) {
-    char c = shortcut[i];
+  while (i < s.size()) {
+    char c = s[i];
     if (c == '^') { mods.push_back(VK_CONTROL); ++i; continue; }
     if (c == '!') { mods.push_back(VK_MENU); ++i; continue; }
     if (c == '+') { mods.push_back(VK_SHIFT); ++i; continue; }
     if (c == '#') { mods.push_back(VK_LWIN); ++i; continue; }
-    std::string rest = toLower(shortcut.substr(i));
-    if (rest == "enter" || rest == "{enter}") mainVk = VK_RETURN;
-    else if (rest == "tab" || rest == "{tab}") mainVk = VK_TAB;
-    else if (rest == "esc" || rest == "{esc}") mainVk = VK_ESCAPE;
-    else if (rest == "space" || rest == "{space}") mainVk = VK_SPACE;
-    else if (rest.size() == 1) mainVk = (WORD)VkKeyScanA(rest[0]) & 0xFF;
+    mainVk = parseShortcutKeyToken(s.substr(i));
     break;
   }
-  if (!mainVk) return;
+  return mainVk != 0;
+}
+
+inline void sendShortcutToWindow(HWND targetHwnd, const std::string &shortcut) {
+  std::vector<WORD> mods;
+  WORD mainVk = 0;
+  if (!parseShortcutSpec(shortcut, mods, mainVk)) return;
+  if (targetHwnd && IsWindow(targetHwnd)) SetForegroundWindow(targetHwnd);
+  Sleep(35);
   std::vector<INPUT> in;
   for (WORD m : mods) { INPUT x{}; x.type = INPUT_KEYBOARD; x.ki.wVk = m; in.push_back(x); }
   { INPUT x{}; x.type = INPUT_KEYBOARD; x.ki.wVk = mainVk; in.push_back(x); }

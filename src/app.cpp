@@ -324,7 +324,8 @@ void showPanel(bool fromTrigger) {
 // Low-Level Keyboard & Mouse Hooks
 // ============================================================================
 LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
-  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey && gApp->parsedHotkey.valid) {
+  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey && !gApp->ui.blurPaused &&
+      gApp->parsedHotkey.valid) {
     auto *kb = (KBDLLHOOKSTRUCT *)lp;
     if (!(kb->flags & LLKHF_INJECTED)) {
       bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
@@ -397,7 +398,7 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
-  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey) {
+  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey && !gApp->ui.blurPaused) {
     auto *ms = (MSLLHOOKSTRUCT *)lp;
     if (!(ms->flags & LLMHF_INJECTED)) {
       if (gApp->dtDownMod != 0 &&
@@ -700,7 +701,31 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       float scale = gApp->ui.getDpi() / 96.f;
       float dipX = GET_X_LPARAM(lp) / scale;
       float dipY = GET_Y_LPARAM(lp) / scale;
-      gApp->ui.handleClick(dipX, dipY);
+      const auto *h = gApp->ui.hitTest(dipX, dipY);
+      gApp->ui.pressedId = (h && !h->disabled) ? h->id : "";
+      if (!gApp->ui.pressedId.empty()) SetCapture(hwnd);
+      return 0;
+    }
+
+    case WM_LBUTTONUP: {
+      if (!gApp) return 0;
+      std::string pid = std::move(gApp->ui.pressedId);
+      gApp->ui.pressedId.clear();
+      if (GetCapture() == hwnd) ReleaseCapture();
+      if (!pid.empty()) {
+        float scale = gApp->ui.getDpi() / 96.f;
+        float dipX = GET_X_LPARAM(lp) / scale;
+        float dipY = GET_Y_LPARAM(lp) / scale;
+        const auto *h = gApp->ui.hitTest(dipX, dipY);
+        if (h && !h->disabled && h->id == pid) {
+          gApp->ui.handleClick(dipX, dipY);
+        }
+      }
+      return 0;
+    }
+
+    case WM_CAPTURECHANGED: {
+      if (gApp) gApp->ui.pressedId.clear();
       return 0;
     }
 
@@ -1008,6 +1033,66 @@ int runSelfTests() {
   }
   emit("[PASS] execHidden dual-pipe non-deadlock verified (stderr=" +
        std::to_string(er.stderrStr.size()) + "B)");
+
+  // 6. Test parseShortcutSpec (human-readable & AHK syntax)
+  {
+    std::vector<WORD> mods;
+    WORD vk = 0;
+    if (!sys::parseShortcutSpec("Ctrl+Shift+V", mods, vk) || mods.size() != 2 || vk != 'V') {
+      emit("[FAIL] parseShortcutSpec Ctrl+Shift+V failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    if (!sys::parseShortcutSpec("Alt+F4", mods, vk) || mods.size() != 1 || vk != VK_F4) {
+      emit("[FAIL] parseShortcutSpec Alt+F4 failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    if (!sys::parseShortcutSpec("^c", mods, vk) || mods.size() != 1 || vk != 'C') {
+      emit("[FAIL] parseShortcutSpec ^c failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    emit("[PASS] parseShortcutSpec (Ctrl+Shift+V / Alt+F4 / ^c) verified");
+  }
+
+  // 7. Test checkRequirements("folders") rejects plain files & accepts directories
+  {
+    Tool ft;
+    ft.manifest.require.push_back("folders");
+    SnapContext fctx;
+    fctx.files.push_back(toUtf8(baseDir + L"\\PLUGIN_SPEC.md"));
+    auto [okFile, msgFile] = checkRequirements(ft, fctx);
+    if (okFile) {
+      emit("[FAIL] require:folders should reject plain file");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    fctx.files.push_back(toUtf8(toolsDir));
+    auto [okDir, msgDir] = checkRequirements(ft, fctx);
+    if (!okDir) {
+      emit("[FAIL] require:folders should accept directory");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    emit("[PASS] checkRequirements(folders) file vs directory distinction verified");
+  }
+
+  // 8. Test d2d::parseHexColor (#RGB and #RRGGBB)
+  {
+    auto fb = d2d::rgba(1, 2, 3, 1.f);
+    auto c3 = d2d::parseHexColor("#0f8", fb);
+    auto c6 = d2d::parseHexColor("#040D1E", fb);
+    auto bad = d2d::parseHexColor("#zzzzzz", fb);
+    if (std::fabs(c3.g - 1.0f) > 0.01f || std::fabs(c6.b - (30.f / 255.f)) > 0.01f ||
+        std::fabs(bad.r - fb.r) > 0.001f) {
+      emit("[FAIL] parseHexColor check failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    emit("[PASS] parseHexColor (#RGB / #RRGGBB / invalid fallback) verified");
+  }
+
   emit("[ALL TESTS PASSED]");
   writeFileUtf8(logPath, log);
   return 0;
