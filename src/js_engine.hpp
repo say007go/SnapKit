@@ -108,7 +108,7 @@ inline JSValue api_clipboard_write(JSContext *ctx, JSValueConst, int argc, JSVal
   JSValue err;
   if (!checkPerm(ctx, "clipboard", err)) return err;
   std::string t = argc > 0 ? jsToString(ctx, argv[0]) : "";
-  sys::clipboardWrite(t);
+  if (!sys::clipboardWrite(t)) return makeRejectedPromise(ctx, "写入剪贴板失败（正被其他程序占用）");
   return makeResolvedPromise(ctx, JS_UNDEFINED);
 }
 

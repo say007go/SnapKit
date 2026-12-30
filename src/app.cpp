@@ -185,13 +185,20 @@ struct AppState {
   int dtLastTapMod = 0;
   ULONGLONG dtLastTapTick = 0;
 
+  // Combo hotkey repeat suppression
+  UINT comboHeldVk = 0;
+
   // Hotkey recording modifier tracking
   int recModDown = 0;
   bool recModDirty = false;
 
-  // Mouse long-press tracking
+  // Mouse trigger tracking (strict DOWN/UP pairing in WH_MOUSE_LL)
   bool mouseBtnDown = false;
   bool mouseLongConsumed = false;
+  bool mouseForwardedDown = false;
+  bool mouseSwallowUp = false;
+  std::string mouseActiveTrigger;
+  POINT mouseDownPt{};
   bool trackingMouseLeave = false;
 };
 
@@ -205,6 +212,7 @@ void updateParsedHotkey() {
   gApp->dtDownTick = 0;
   gApp->dtLastTapMod = 0;
   gApp->dtLastTapTick = 0;
+  gApp->comboHeldVk = 0;
 }
 
 void savePanelGeometry() {
@@ -257,6 +265,22 @@ void forceForeground(HWND hwnd) {
   if (attached) AttachThreadInput(fgTid, curTid, FALSE);
 }
 
+float getMonitorDpi(HMONITOR hm, HWND fallbackHwnd) {
+  using GetDpiForMonitorFn = HRESULT(WINAPI *)(HMONITOR, int, UINT *, UINT *);
+  static GetDpiForMonitorFn fn = nullptr;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    HMODULE mod = LoadLibraryW(L"shcore.dll");
+    if (mod) fn = (GetDpiForMonitorFn)GetProcAddress(mod, "GetDpiForMonitor");
+  }
+  if (fn && hm) {
+    UINT dx = 96, dy = 96;
+    if (SUCCEEDED(fn(hm, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx > 0) return (float)dx;
+  }
+  return fallbackHwnd ? (float)GetDpiForWindow(fallbackHwnd) : 96.f;
+}
+
 void showPanel(bool fromTrigger) {
   if (!gApp || !gApp->hwnd) return;
   KillTimer(gApp->hwnd, TIMER_BLUR_HIDE);
@@ -294,7 +318,7 @@ void showPanel(bool fromTrigger) {
   MONITORINFO mi{sizeof(mi)};
   GetMonitorInfoW(hm, &mi);
 
-  float scale = gApp->ui.getDpi() / 96.f;
+  float scale = getMonitorDpi(hm, gApp->hwnd) / 96.f;
   int wPx = std::max(280, (int)std::round(gApp->config.panelWidth * scale));
   int hPx = std::max(260, (int)std::round(gApp->config.panelHeight * scale));
 
@@ -380,7 +404,12 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
           gApp->dtDownMod = 0;
           gApp->dtOtherKeyPressed = false;
         }
+      } else if (isUp && gApp->comboHeldVk != 0 && vk == gApp->comboHeldVk) {
+        gApp->comboHeldVk = 0;
       } else if (isDown && vk == gApp->parsedHotkey.mainVk) {
+        if (gApp->comboHeldVk == vk) {
+          return 1; // Suppress auto-repeat while combo key is held
+        }
         bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
         bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -388,6 +417,7 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
                    ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
         if (ctrl == gApp->parsedHotkey.reqCtrl && alt == gApp->parsedHotkey.reqAlt &&
             shift == gApp->parsedHotkey.reqShift && win == gApp->parsedHotkey.reqWin) {
+          gApp->comboHeldVk = vk;
           PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
           return 1; // Swallow matched combo
         }
@@ -397,50 +427,138 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
   return CallNextHookEx(nullptr, nCode, wp, lp);
 }
 
+void injectMouseTrigger(const std::string &trigger, bool sendDown, bool sendUp) {
+  INPUT in[2]{};
+  UINT n = 0;
+  DWORD downFlag = 0, upFlag = 0, xData = 0;
+  if (trigger == "MButton") {
+    downFlag = MOUSEEVENTF_MIDDLEDOWN;
+    upFlag = MOUSEEVENTF_MIDDLEUP;
+  } else if (trigger == "XButton1") {
+    downFlag = MOUSEEVENTF_XDOWN;
+    upFlag = MOUSEEVENTF_XUP;
+    xData = XBUTTON1;
+  } else if (trigger == "XButton2") {
+    downFlag = MOUSEEVENTF_XDOWN;
+    upFlag = MOUSEEVENTF_XUP;
+    xData = XBUTTON2;
+  } else {
+    return;
+  }
+  if (sendDown) {
+    in[n].type = INPUT_MOUSE;
+    in[n].mi.dwFlags = downFlag;
+    in[n].mi.mouseData = xData;
+    ++n;
+  }
+  if (sendUp) {
+    in[n].type = INPUT_MOUSE;
+    in[n].mi.dwFlags = upFlag;
+    in[n].mi.mouseData = xData;
+    ++n;
+  }
+  if (n > 0) SendInput(n, in, sizeof(INPUT));
+}
+
+bool matchMouseEvent(const std::string &mt, WPARAM wp, const MSLLHOOKSTRUCT *ms,
+                     bool &isDown, bool &isUp) {
+  isDown = false;
+  isUp = false;
+  if (mt == "MButton") {
+    isDown = (wp == WM_MBUTTONDOWN);
+    isUp = (wp == WM_MBUTTONUP);
+  } else if (mt == "XButton1") {
+    WORD xb = HIWORD(ms->mouseData);
+    isDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON1);
+    isUp = (wp == WM_XBUTTONUP && xb == XBUTTON1);
+  } else if (mt == "XButton2") {
+    WORD xb = HIWORD(ms->mouseData);
+    isDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON2);
+    isUp = (wp == WM_XBUTTONUP && xb == XBUTTON2);
+  }
+  return isDown || isUp;
+}
+
 LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
-  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey && !gApp->ui.blurPaused) {
+  if (nCode == HC_ACTION && gApp) {
     auto *ms = (MSLLHOOKSTRUCT *)lp;
     if (!(ms->flags & LLMHF_INJECTED)) {
-      if (gApp->dtDownMod != 0 &&
+      if (!gApp->ui.recordingHotkey && !gApp->ui.blurPaused && gApp->dtDownMod != 0 &&
           (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
            wp == WM_XBUTTONDOWN || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL)) {
         gApp->dtOtherKeyPressed = true;
         gApp->dtLastTapMod = 0;
       }
 
-      if (gApp->config.mouseTrigger != "none") {
-        bool matchDown = false, matchUp = false;
-        const auto &mt = gApp->config.mouseTrigger;
-        if (mt == "MButton") {
-          matchDown = (wp == WM_MBUTTONDOWN);
-          matchUp = (wp == WM_MBUTTONUP);
-        } else if (mt == "XButton1") {
-          WORD xb = HIWORD(ms->mouseData);
-          matchDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON1);
-          matchUp = (wp == WM_XBUTTONUP && xb == XBUTTON1);
-        } else if (mt == "XButton2") {
-          WORD xb = HIWORD(ms->mouseData);
-          matchDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON2);
-          matchUp = (wp == WM_XBUTTONUP && xb == XBUTTON2);
+      // 1. Always finish any in-flight tracked button press so DOWN/UP stay strictly paired
+      if (gApp->mouseBtnDown || gApp->mouseSwallowUp) {
+        const std::string &activeMt =
+            !gApp->mouseActiveTrigger.empty() ? gApp->mouseActiveTrigger : gApp->config.mouseTrigger;
+
+        // If user starts dragging before long-press fires, forward DOWN immediately for native drag
+        if (gApp->mouseBtnDown && !gApp->mouseLongConsumed && !gApp->mouseForwardedDown &&
+            wp == WM_MOUSEMOVE) {
+          int dx = ms->pt.x - gApp->mouseDownPt.x;
+          int dy = ms->pt.y - gApp->mouseDownPt.y;
+          if (dx * dx + dy * dy > 144) { // > 12px drag threshold
+            KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
+            gApp->mouseForwardedDown = true;
+            injectMouseTrigger(activeMt, true, false);
+          }
         }
 
+        bool isDown = false, isUp = false;
+        if (matchMouseEvent(activeMt, wp, ms, isDown, isUp) && isUp) {
+          if (gApp->mouseSwallowUp) {
+            gApp->mouseSwallowUp = false;
+            gApp->mouseActiveTrigger.clear();
+            return 1; // Paired swallow with short-press DOWN
+          }
+          if (gApp->mouseBtnDown) {
+            bool consumed = gApp->mouseLongConsumed;
+            bool forwarded = gApp->mouseForwardedDown;
+            std::string trig = activeMt;
+            gApp->mouseBtnDown = false;
+            gApp->mouseLongConsumed = false;
+            gApp->mouseForwardedDown = false;
+            gApp->mouseActiveTrigger.clear();
+            KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
+
+            if (forwarded) {
+              // DOWN was already forwarded for dragging -> let physical UP pass through
+              return CallNextHookEx(nullptr, nCode, wp, lp);
+            }
+            if (consumed) {
+              // Long-press triggered SnapKit & DOWN was swallowed -> swallow UP cleanly
+              return 1;
+            }
+            // Short click (<250ms) in long-press mode -> replay paired DOWN + UP
+            injectMouseTrigger(trig, true, true);
+            return 1;
+          }
+        }
+      }
+
+      // 2. Start new mouse trigger only when not recording hotkey / not in modal blurPaused
+      if (!gApp->ui.recordingHotkey && !gApp->ui.blurPaused &&
+          gApp->config.mouseTrigger != "none") {
+        bool matchDown = false, matchUp = false;
+        matchMouseEvent(gApp->config.mouseTrigger, wp, ms, matchDown, matchUp);
         if (matchDown) {
           if (gApp->config.mouseLongPress) {
             gApp->mouseBtnDown = true;
             gApp->mouseLongConsumed = false;
+            gApp->mouseForwardedDown = false;
+            gApp->mouseSwallowUp = false;
+            gApp->mouseActiveTrigger = gApp->config.mouseTrigger;
+            gApp->mouseDownPt = ms->pt;
             SetTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS, 250, nullptr);
+            return 1; // Swallow DOWN; either long-press consumes both or short-click replays pair
           } else {
+            gApp->mouseSwallowUp = true;
+            gApp->mouseActiveTrigger = gApp->config.mouseTrigger;
             PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
-            return 1;
-          }
-        } else if (matchUp) {
-          if (gApp->mouseBtnDown) {
-            gApp->mouseBtnDown = false;
-            KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
-            if (gApp->mouseLongConsumed) {
-              gApp->mouseLongConsumed = false;
-              return 1; // Swallow up after long-press trigger
-            }
+            return 1; // Swallow DOWN; matching UP will also be swallowed
           }
         }
       }
@@ -454,6 +572,10 @@ LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
 // ============================================================================
 void addTrayIcon() {
   if (!gApp || !gApp->hwnd) return;
+  if (gApp->nid.hIcon) {
+    DestroyIcon(gApp->nid.hIcon);
+    gApp->nid.hIcon = nullptr;
+  }
   ZeroMemory(&gApp->nid, sizeof(gApp->nid));
   gApp->nid.cbSize = sizeof(NOTIFYICONDATAW);
   gApp->nid.hWnd = gApp->hwnd;
@@ -490,9 +612,12 @@ void showTrayMenu() {
 
   POINT pt{};
   GetCursorPos(&pt);
+  gApp->ui.blurPaused = true;
   SetForegroundWindow(gApp->hwnd);
   UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_BOTTOMALIGN,
                               pt.x, pt.y, gApp->hwnd, nullptr);
+  PostMessageW(gApp->hwnd, WM_NULL, 0, 0);
+  gApp->ui.blurPaused = false;
   DestroyMenu(m);
 
   if (cmd == ID_TRAY_OPEN) {
@@ -548,7 +673,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
       } else if (wp == TIMER_MOUSE_LONGPRESS) {
         KillTimer(hwnd, TIMER_MOUSE_LONGPRESS);
-        if (gApp->mouseBtnDown) {
+        if (gApp->mouseBtnDown && !gApp->mouseForwardedDown) {
           gApp->mouseLongConsumed = true;
           showPanel(true);
         }
@@ -749,6 +874,13 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     }
 
+    case WM_COMMAND: {
+      if (gApp && HIWORD(wp) == EN_CHANGE && lp) {
+        gApp->ui.updateEditScrollBar((HWND)lp);
+      }
+      return 0;
+    }
+
     case WM_CTLCOLOREDIT: {
       if (!gApp) break;
       HDC dc = (HDC)wp;
@@ -857,6 +989,17 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       break;
+    }
+
+    case WM_DPICHANGED: {
+      if (gApp && lp) {
+        auto *suggested = (const RECT *)lp;
+        SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                     suggested->right - suggested->left, suggested->bottom - suggested->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
     }
 
     case WM_SETTINGCHANGE: {
@@ -1261,6 +1404,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
   if (app.mouseHook) UnhookWindowsHookEx(app.mouseHook);
   removeTrayIcon();
   app.ui.clearEdits();
+  app.ui.renderer.shutdown();
   if (app.ui.editFont) DeleteObject(app.ui.editFont);
   if (app.ui.editBgBrush) DeleteObject(app.ui.editBgBrush);
   gApp = nullptr;

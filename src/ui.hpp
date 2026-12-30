@@ -165,6 +165,44 @@ public:
     return sys::isSystemDarkMode();
   }
 
+  static void setEditWindowTheme(HWND eh, bool dark) {
+    using SetWindowThemeFn = HRESULT(WINAPI *)(HWND, LPCWSTR, LPCWSTR);
+    static SetWindowThemeFn fn = nullptr;
+    static bool tried = false;
+    if (!tried) {
+      tried = true;
+      HMODULE mod = LoadLibraryW(L"uxtheme.dll");
+      if (mod) fn = (SetWindowThemeFn)GetProcAddress(mod, "SetWindowTheme");
+    }
+    if (fn && eh) fn(eh, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+  }
+
+  void updateEditScrollBar(HWND eh) const {
+    if (!eh) return;
+    LONG style = GetWindowLongW(eh, GWL_STYLE);
+    if (!(style & ES_MULTILINE)) return;
+    RECT rc{};
+    SendMessageW(eh, EM_GETRECT, 0, (LPARAM)&rc);
+    int h = rc.bottom - rc.top;
+    if (h <= 0) {
+      GetClientRect(eh, &rc);
+      h = rc.bottom - rc.top;
+    }
+    int lineH = 16;
+    HDC dc = GetDC(eh);
+    if (dc) {
+      HFONT hf = (HFONT)SendMessageW(eh, WM_GETFONT, 0, 0);
+      HGDIOBJ old = hf ? SelectObject(dc, hf) : nullptr;
+      TEXTMETRICW tm{};
+      if (GetTextMetricsW(dc, &tm) && tm.tmHeight > 0) lineH = tm.tmHeight;
+      if (old) SelectObject(dc, old);
+      ReleaseDC(eh, dc);
+    }
+    int visibleLines = std::max(1, h / std::max(1, lineH));
+    int lineCount = (int)SendMessageW(eh, EM_GETLINECOUNT, 0, 0);
+    ShowScrollBar(eh, SB_VERT, (lineCount > visibleLines) ? TRUE : FALSE);
+  }
+
   void applyDwmTheme() {
     if (!hwnd) return;
     BOOL dark = isDarkTheme() ? TRUE : FALSE;
@@ -173,7 +211,11 @@ public:
     lastEditDark = isDarkTheme();
     editBgBrush = CreateSolidBrush(lastEditDark ? RGB(36, 36, 36) : RGB(252, 252, 252));
     for (auto &e : edits) {
-      if (e.hwnd) InvalidateRect(e.hwnd, nullptr, TRUE);
+      if (e.hwnd) {
+        setEditWindowTheme(e.hwnd, lastEditDark);
+        if (e.multiline) updateEditScrollBar(e.hwnd);
+        InvalidateRect(e.hwnd, nullptr, TRUE);
+      }
     }
   }
 
@@ -411,7 +453,10 @@ public:
         BOOL shouldShow = (dipRc.top >= 38.f && dipRc.bottom <= lastBodyBottom) ? TRUE : FALSE;
         BOOL isVis = IsWindowVisible(e.hwnd);
         if (shouldShow != isVis) ShowWindow(e.hwnd, shouldShow ? SW_SHOW : SW_HIDE);
-        if (moved) MoveWindow(e.hwnd, px, py, pw, ph, TRUE);
+        if (moved) {
+          MoveWindow(e.hwnd, px, py, pw, ph, TRUE);
+          if (e.multiline) updateEditScrollBar(e.hwnd);
+        }
         return;
       }
     }
@@ -424,7 +469,9 @@ public:
                               hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (eh) {
       SetLayeredWindowAttributes(eh, 0, 255, LWA_ALPHA);
+      setEditWindowTheme(eh, isDarkTheme());
       SendMessageW(eh, WM_SETFONT, (WPARAM)editFont, TRUE);
+      if (multiline) updateEditScrollBar(eh);
       if (!multiline && !placeholder.empty()) {
         std::wstring phW = toWide(placeholder);
         SendMessageW(eh, EM_SETCUEBANNER, FALSE, (LPARAM)phW.c_str());
