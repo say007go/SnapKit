@@ -177,7 +177,7 @@ inline void openUrl(const std::string &url) {
   ShellExecuteW(nullptr, L"open", toWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-inline std::string pickPathDialog(HWND owner, bool isFolder) {
+inline std::string pickPathDialog(HWND owner, bool isFolder, bool keepLink=false) {
   if (isFolder) {
     IFileOpenDialog *dlg = nullptr;
     std::string result;
@@ -210,7 +210,7 @@ inline std::string pickPathDialog(HWND owner, bool isFolder) {
     ofn.nMaxFile = 4096;
     ofn.lpstrFilter = L"所有文件 (*.*)\0*.*\0";
     ofn.lpstrTitle = L"选择文件";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.Flags = (keepLink ? OFN_NODEREFERENCELINKS : 0) | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) return toUtf8(buf);
     return {};
   }

@@ -85,13 +85,13 @@ Write-Host "Build succeeded: $OutExe ($sizeMB MB)" -ForegroundColor Green
 
 if (-not $SkipTests) {
     Write-Host "`nRunning --test..." -ForegroundColor Cyan
-    $pTest = Start-Process -FilePath $OutExe -ArgumentList "--test" -Wait -PassThru
+    $pTest = Start-Process -FilePath $OutExe -ArgumentList "--test" -WindowStyle Hidden -Wait -PassThru
     $testLog = Join-Path $CacheDir "test-result.txt"
     if (Test-Path $testLog) { Get-Content $testLog -Encoding UTF8 | Write-Host }
     if ($pTest.ExitCode -ne 0) { throw "--test failed with exit code $($pTest.ExitCode)" }
 
     Write-Host "Running --smoke..." -ForegroundColor Cyan
-    $pSmoke = Start-Process -FilePath $OutExe -ArgumentList "--smoke" -Wait -PassThru
+    $pSmoke = Start-Process -FilePath $OutExe -ArgumentList "--smoke" -WindowStyle Hidden -Wait -PassThru
     if ($pSmoke.ExitCode -ne 0) { throw "--smoke failed with exit code $($pSmoke.ExitCode)" }
     Write-Host "Smoke test passed!" -ForegroundColor Green
 }

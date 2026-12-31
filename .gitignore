@@ -8,10 +8,46 @@ build_cache/
 
 # User-local runtime config & private handoff notes (never push to GitHub)
 config.json
+shortcuts.json
+shortcuts.json.tmp
 HANDOFF.local.md
 
 # Runtime cache & logs
-data/
+/data/*
+!/data/plugins/
+/data/plugins/*
+!/data/plugins/color-picker/
+/data/plugins/color-picker/*
+!/data/plugins/color-picker/main.js
+!/data/plugins/color-picker/plugin.json
+!/data/plugins/copy-file-path/
+/data/plugins/copy-file-path/*
+!/data/plugins/copy-file-path/main.js
+!/data/plugins/copy-file-path/plugin.json
+!/data/plugins/dissolve-folder/
+/data/plugins/dissolve-folder/*
+!/data/plugins/dissolve-folder/main.js
+!/data/plugins/dissolve-folder/plugin.json
+!/data/plugins/filter-files/
+/data/plugins/filter-files/*
+!/data/plugins/filter-files/main.js
+!/data/plugins/filter-files/plugin.json
+!/data/plugins/obsidian-clear-format/
+/data/plugins/obsidian-clear-format/*
+!/data/plugins/obsidian-clear-format/main.js
+!/data/plugins/obsidian-clear-format/plugin.json
+!/data/plugins/open-install-dir/
+/data/plugins/open-install-dir/*
+!/data/plugins/open-install-dir/main.js
+!/data/plugins/open-install-dir/plugin.json
+!/data/plugins/quick-extract/
+/data/plugins/quick-extract/*
+!/data/plugins/quick-extract/main.js
+!/data/plugins/quick-extract/plugin.json
+!/data/plugins/swap-filenames/
+/data/plugins/swap-filenames/*
+!/data/plugins/swap-filenames/main.js
+!/data/plugins/swap-filenames/plugin.json
 *.log
 
 # OS & editor files

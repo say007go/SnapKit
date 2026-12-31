@@ -1,6 +1,6 @@
 # SnapKit 插件开发规范（PLUGIN_SPEC）
 
-> **致开发者与 AI Agent**：本规范是 SnapKit 插件系统的唯一权威契约。任何新增或修改的插件必须严格遵守本文件与 `schemas/tool.schema.json`，不符合规范的插件将被软件本体拒绝加载。
+> **致开发者与 AI Agent**：本规范是 SnapKit 插件系统的唯一权威契约。任何新增或修改的插件必须严格遵守本文件与 `schemas/plugin.schema.json`，不符合规范的插件将被软件本体拒绝加载。
 
 ## 1. 核心铁律（不可违反）
 
@@ -8,9 +8,9 @@
    * **禁止**插件包含任何 `.html`、`.css` 文件或自行创建窗口、操作 DOM、注入样式。
    * 所有按钮、表单、结果视图、错误提示与通知均由 SnapKit 本体按 Windows 11 Fluent 规范统一渲染。
 2. **纯 JS 单文件运行时**
-   * 每个插件目录只包含 `tool.json` 与 `main.js`（由本体内置 **QuickJS-NG** ES Module 运行时单文件加载，不支持相对路径 `import` 同级 `.js` 文件；为纯 ES2023 环境，无浏览器 `window`/`document`/`fetch` 或 Node.js 内置模块，网络请求请统一使用 `api.http.fetch`）。
+   * 每个插件目录只包含 `plugin.json` 与 `main.js`（由本体内置 **QuickJS-NG** ES Module 运行时单文件加载，不支持相对路径 `import` 同级 `.js` 文件；为纯 ES2023 环境，无浏览器 `window`/`document`/`fetch` 或 Node.js 内置模块，网络请求请统一使用 `api.http.fetch`）。
    * **禁止**引入外部 npm 依赖或 `node_modules`，**禁止**假设用户安装了 Python / Node 等外部环境。
-   * 如确需调用本机命令行工具（如 `tar.exe`、`7z.exe`、`ffmpeg.exe`），必须通过受控的 `api.exec()` 调用，并在 `tool.json` 中显式声明 `"exec"` 权限。
+   * 如确需调用本机命令行工具（如 `tar.exe`、`7z.exe`、`ffmpeg.exe`），必须通过受控的 `api.exec()` 调用，并在 `plugin.json` 中显式声明 `"exec"` 权限。
 3. **安全删除原则**
    * 任何涉及删除用户文件或文件夹的逻辑，**必须**调用 `api.trash(path)` 将目标移入系统回收站，**严禁**执行不可恢复的永久删除。
 4. **图标与文案克制**
@@ -19,26 +19,26 @@
 
 ## 2. 目录结构与命名
 
-插件放置在运行目录下的 `tools/` 中，**一个子文件夹即一个独立插件**，支持热重载：
+插件放置在运行目录下的 `data/plugins/` 中，**一个子文件夹即一个独立插件**，支持热重载：
 
 ```text
-tools/
+data/plugins/
   <plugin-id>/
-    tool.json     # 必填：插件清单、交互模式、表单定义与权限声明
+    plugin.json     # 必填：插件清单、交互模式、表单定义与权限声明
     main.js       # 必填：导出 run() 函数
 ```
 
-* `<plugin-id>` 必须使用小写 `kebab-case`（如 `color-picker`、`dissolve-folder`），且与 `tool.json` 中的 `id` 完全一致。
+* `<plugin-id>` 必须使用小写 `kebab-case`（如 `color-picker`、`dissolve-folder`），且与 `plugin.json` 中的 `id` 完全一致。
 
-## 3. `tool.json` 清单规范
+## 3. `plugin.json` 清单规范
 
-完整机器校验定义见 [`schemas/tool.schema.json`](./schemas/tool.schema.json)。
+完整机器校验定义见 [`schemas/plugin.schema.json`](./schemas/plugin.schema.json)。
 
 | 字段 | 类型 | 必填 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `id` | `string` | 是 | 唯一标识，小写字母、数字和连字符（`^[a-z0-9]+(-[a-z0-9]+)*$`），须与目录名一致 |
 | `name` | `string` | 是 | 显示在面板上的工具名。建议 **2–6 个汉字**（或 ≤ 14 英文字符），采用“动词+名词”结构 |
-| `description` | `string` | 否 | 一句话用途说明，用于鼠标悬停 Tooltip（≤ 40 字符） |
+| `description` | `string` | 否 | 一句话用途说明，用于鼠标悬停 Plugintip（≤ 40 字符） |
 | `icon` | `string` | 是 | 必须在第 6 节内置 Fluent 图标白名单中 |
 | `category` | `string` | 否 | 分组标签，如 `"全局"`、`"文件"`、`"文本"`、`"开发"` |
 | `apps` | `string[]` | 是 | 生效的进程名列表。`["*"]` 表示全局显示；`["explorer.exe"]` 表示仅在资源管理器显示（不区分大小写） |
@@ -98,7 +98,7 @@ export async function run({ context, inputs, api }) {
 
 ### 5.2 `api` 宿主能力 SDK
 
-调用某类能力前，须在 `tool.json` 的 `permissions` 中声明对应权限：
+调用某类能力前，须在 `plugin.json` 的 `permissions` 中声明对应权限：
 
 * `api.clipboard.readText()` / `api.clipboard.writeText(text)`（权限：`clipboard`）
 * `api.fs.listDir(dirPath)` -> `Promise<Array<{ name, path, isDir, size }>>`（权限：`fs`）
@@ -137,7 +137,7 @@ return { ok: false, message: "具体且可操作的错误原因" };
 
 ## 6. 内置 Fluent UI System Icons 白名单
 
-所有图标均来自 `microsoft/fluentui-system-icons`（20px Regular），已预烘焙为矢量路径打包在本体中。插件 `tool.json` 的 `icon` 字段**只能**从以下白名单中选择（新增图标需先同步更新本体矢量图标库与 `schemas/tool.schema.json`）：
+所有图标均来自 `microsoft/fluentui-system-icons`（20px Regular），已预烘焙为矢量路径打包在本体中。插件 `plugin.json` 的 `icon` 字段**只能**从以下白名单中选择（新增图标需先同步更新本体矢量图标库与 `schemas/plugin.schema.json`）：
 
 * **通用与效率**：`apps`, `flash`, `sparkle`, `search`, `filter`, `settings`, `wrench`, `pin`, `star`, `history`, `clock`, `calculator`, `translate`, `info`, `checkmark-circle`, `dismiss-circle`
 * **文件与资源管理器**：`folder`, `folder-open`, `folder-add`, `folder-arrow-up`, `folder-arrow-right`, `folder-zip`, `archive`, `document`, `document-text`, `document-copy`, `document-search`, `arrow-export`, `arrow-import`, `delete`, `rename`, `open`
@@ -149,10 +149,10 @@ return { ok: false, message: "具体且可操作的错误原因" };
 
 每次编写完新插件后，请逐项自查：
 
-1. 目录名与 `tool.json` 的 `id` 是否完全一致且为小写 `kebab-case`？
+1. 目录名与 `plugin.json` 的 `id` 是否完全一致且为小写 `kebab-case`？
 2. 是否没有创建任何 `.html` / `.css` 文件或引入第三方依赖？
 3. `icon` 是否严格命中第 6 节白名单？
 4. `permissions` 是否完整覆盖了 `main.js` 中调用的所有 `api.*`？
 5. 涉及删除操作是否全部使用 `api.trash()`？
-6. `tool.json` 是否符合 `schemas/tool.schema.json`？
+6. `plugin.json` 是否符合 `schemas/plugin.schema.json`？
 7. 异常分支是否均返回 `{ ok: false, message }` 而非未捕获异常？

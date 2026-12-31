@@ -17,7 +17,7 @@ struct RuntimeHostCallbacks {
 };
 
 struct ExecEnv {
-  const Tool *tool = nullptr;
+  const Plugin *plugin = nullptr;
   RuntimeHostCallbacks cb;
   ULONGLONG cpuDeadline = 0;
   bool timeoutPaused = false;
@@ -87,8 +87,8 @@ inline JSValue makeRejectedPromise(JSContext *ctx, const std::string &errMsg) {
 
 inline bool checkPerm(JSContext *ctx, const char *perm, JSValue &outErr) {
   auto *env = (ExecEnv *)JS_GetContextOpaque(ctx);
-  if (!env || !env->tool || !env->tool->manifest.permissions.count(perm)) {
-    outErr = makeRejectedPromise(ctx, std::string("插件未在 tool.json 中声明权限: ") + perm);
+  if (!env || !env->plugin || !env->plugin->manifest.permissions.count(perm)) {
+    outErr = makeRejectedPromise(ctx, std::string("插件未在 plugin.json 中声明权限: ") + perm);
     return false;
   }
   return true;
@@ -564,7 +564,7 @@ inline SnapResult parseSnapResult(JSContext *ctx, JSValue val) {
   return res;
 }
 
-inline SnapResult executePlugin(const Tool &tool, const SnapContext &sc,
+inline SnapResult executePlugin(const Plugin &plugin, const SnapContext &sc,
                                 const std::map<std::string, Json> &inputs,
                                 const RuntimeHostCallbacks &cb) {
   SnapResult result;
@@ -576,10 +576,10 @@ inline SnapResult executePlugin(const Tool &tool, const SnapContext &sc,
   }
   JS_SetMemoryLimit(rt, 32 * 1024 * 1024);
   JS_SetMaxStackSize(rt, 1024 * 1024);
-  JS_SetModuleLoaderFunc(rt, nullptr, pluginModuleLoader, (void *)&tool.code);
+  JS_SetModuleLoaderFunc(rt, nullptr, pluginModuleLoader, (void *)&plugin.code);
 
   JSContext *ctx = JS_NewContext(rt);
-  ExecEnv env{&tool, cb, GetTickCount64() + 15000, false, false};
+  ExecEnv env{&plugin, cb, GetTickCount64() + 15000, false, false};
   JS_SetContextOpaque(ctx, &env);
   JS_SetInterruptHandler(rt, jsInterruptHandler, &env);
 

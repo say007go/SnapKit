@@ -84,7 +84,7 @@ inline bool writeFileUtf8(const std::wstring &path, const std::string &content) 
   BOOL ok = content.empty() ? TRUE
                             : WriteFile(h, content.data(), (DWORD)content.size(), &written, nullptr);
   CloseHandle(h);
-  return ok != FALSE;
+  return ok != FALSE && written==content.size();
 }
 
 // ============================================================================
@@ -373,6 +373,7 @@ struct Config {
   int columns = 3;                      // 3 | 4
   bool hideOnBlur = true;
   bool launchAtStartup = false;
+  bool defaultQuick = false;
   bool showGlobalWhenContextMatches = true;
   int panelWidth = 328;
   int panelHeight = 320;
@@ -380,18 +381,21 @@ struct Config {
   int panelX = 0;
   int panelY = 0;
 
+  bool unreadable=false;
   static Config load(const std::wstring &path) {
     Config c;
     std::string raw;
     Json j;
     if (!readFileUtf8(path, raw) || !Json::parse(raw, j) || j.type != Json::Object) {
-      c.save(path);
+      // prepareData creates missing files. Never overwrite malformed user settings.
+      c.unreadable=true;
       return c;
     }
     c.hotkey = j.getStr("hotkey", "Alt+Space");
     c.mouseTrigger = j.getStr("mouseTrigger", "none");
     c.mouseLongPress = j.getBool("mouseLongPress", true);
     c.ignoreFullscreen = j.getBool("ignoreFullscreen", true);
+    c.defaultQuick = j.getStr("defaultPanel", "plugins") == "shortcuts";
     c.popupPosition = j.getStr("popupPosition", "cursor");
     c.theme = j.getStr("theme", "system");
     c.columns = (int)j.getNum("columns", 3);
@@ -415,6 +419,7 @@ struct Config {
     j.set("mouseTrigger", Json::makeStr(mouseTrigger));
     j.set("mouseLongPress", Json::makeBool(mouseLongPress));
     j.set("ignoreFullscreen", Json::makeBool(ignoreFullscreen));
+    j.set("defaultPanel", Json::makeStr(defaultQuick ? "shortcuts" : "plugins"));
     j.set("popupPosition", Json::makeStr(popupPosition));
     j.set("theme", Json::makeStr(theme));
     j.set("columns", Json::makeNum(columns));
@@ -427,7 +432,12 @@ struct Config {
       j.set("panelX", Json::makeNum(panelX));
       j.set("panelY", Json::makeNum(panelY));
     }
-    return writeFileUtf8(path, j.dump(2) + "\n");
+    if (unreadable) return false;
+    auto tmp=path+L".tmp";
+    auto raw=j.dump(2)+"\n";
+    std::string check;
+    return writeFileUtf8(tmp,raw) && readFileUtf8(tmp,check) && check==raw &&
+           MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
   }
 };
 
@@ -452,7 +462,7 @@ struct InputField {
   std::vector<InputOption> options;
 };
 
-struct ToolManifest {
+struct PluginManifest {
   std::string id;
   std::string name;
   std::string description;
@@ -465,8 +475,8 @@ struct ToolManifest {
   std::set<std::string> permissions;
 };
 
-struct Tool {
-  ToolManifest manifest;
+struct Plugin {
+  PluginManifest manifest;
   std::string code;
   std::wstring dirPath;
 };
@@ -554,35 +564,35 @@ inline bool isKebabCase(const std::string &s) {
   return !prevDash;
 }
 
-inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::wstring &cacheDir,
+inline std::vector<Plugin> loadAllPlugins(const std::wstring &pluginsDir, const std::wstring &cacheDir,
                                       std::vector<std::string> *outErrors = nullptr) {
-  std::vector<Tool> tools;
+  std::vector<Plugin> plugins;
   std::vector<std::string> errors;
 
   WIN32_FIND_DATAW fd{};
-  HANDLE hf = FindFirstFileW((toolsDir + L"\\*").c_str(), &fd);
+  HANDLE hf = FindFirstFileW((pluginsDir + L"\\*").c_str(), &fd);
   if (hf != INVALID_HANDLE_VALUE) {
     do {
       if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
       std::wstring folderW = fd.cFileName;
       if (folderW.empty() || folderW[0] == L'.' || folderW[0] == L'_') continue;
       std::string folder = toUtf8(folderW);
-      std::wstring dir = toolsDir + L"\\" + folderW;
-      std::wstring mPath = dir + L"\\tool.json";
+      std::wstring dir = pluginsDir + L"\\" + folderW;
+      std::wstring mPath = dir + L"\\plugin.json";
       std::wstring cPath = dir + L"\\main.js";
 
       std::string mRaw, code;
       if (!readFileUtf8(mPath, mRaw) || !readFileUtf8(cPath, code)) {
-        errors.push_back("[" + folder + "] 缺少 tool.json 或 main.js");
+        errors.push_back("[" + folder + "] 缺少 plugin.json 或 main.js");
         continue;
       }
       Json j;
       if (!Json::parse(mRaw, j) || j.type != Json::Object) {
-        errors.push_back("[" + folder + "] tool.json 解析失败或根节点不是对象");
+        errors.push_back("[" + folder + "] plugin.json 解析失败或根节点不是对象");
         continue;
       }
 
-      Tool t;
+      Plugin t;
       t.dirPath = dir;
       t.code = std::move(code);
       t.manifest.id = j.getStr("id");
@@ -663,13 +673,13 @@ inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::w
         continue;
       }
 
-      tools.push_back(std::move(t));
+      plugins.push_back(std::move(t));
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
   }
 
-  std::sort(tools.begin(), tools.end(),
-            [](const Tool &a, const Tool &b) { return a.manifest.id < b.manifest.id; });
+  std::sort(plugins.begin(), plugins.end(),
+            [](const Plugin &a, const Plugin &b) { return a.manifest.id < b.manifest.id; });
 
   std::wstring logPath = cacheDir + L"\\plugin-errors.log";
   if (!errors.empty()) {
@@ -681,16 +691,16 @@ inline std::vector<Tool> loadAllTools(const std::wstring &toolsDir, const std::w
     DeleteFileW(logPath.c_str());
   }
   if (outErrors) *outErrors = errors;
-  return tools;
+  return plugins;
 }
 
-inline bool isGlobalTool(const Tool &t) {
+inline bool isGlobalPlugin(const Plugin &t) {
   for (auto &a : t.manifest.apps)
     if (a == "*") return true;
   return false;
 }
 
-inline bool matchesCurrentApp(const Tool &t, const std::string &appName) {
+inline bool matchesCurrentApp(const Plugin &t, const std::string &appName) {
   if (appName.empty()) return false;
   std::string cur = toLower(appName);
   for (auto &a : t.manifest.apps) {
@@ -699,7 +709,7 @@ inline bool matchesCurrentApp(const Tool &t, const std::string &appName) {
   return false;
 }
 
-inline std::pair<bool, std::string> checkRequirements(const Tool &t, const SnapContext &ctx) {
+inline std::pair<bool, std::string> checkRequirements(const Plugin &t, const SnapContext &ctx) {
   for (auto &r : t.manifest.require) {
     if (r == "selection" && ctx.selection.empty()) return {false, "需要先选中文本"};
     if (r == "clipboard" && ctx.clipboard.empty()) return {false, "剪贴板为空"};

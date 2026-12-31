@@ -3,6 +3,7 @@
 #include "js_engine.hpp"
 #include "sys.hpp"
 #include "ui.hpp"
+#include "migration.hpp"
 
 #include <commctrl.h>
 #include <windowsx.h>
@@ -20,6 +21,7 @@ constexpr UINT_PTR TIMER_BLUR_HIDE = 9002;
 constexpr UINT_PTR TIMER_MOUSE_LONGPRESS = 9003;
 constexpr UINT_PTR TIMER_HOTKEY_SINGLE_COMMIT = 9004;
 constexpr UINT_PTR TIMER_TOOLTIP = 9005;
+constexpr UINT_PTR TIMER_GROUP_SCROLL = 9006;
 
 constexpr UINT ID_TRAY_OPEN = 1001;
 constexpr UINT ID_TRAY_TOOLS = 1002;
@@ -200,6 +202,21 @@ struct AppState {
   std::string mouseActiveTrigger;
   POINT mouseDownPt{};
   bool trackingMouseLeave = false;
+  // One page change per wheel burst, including precision touchpad inertia.
+  struct TabWheel {
+    ULONGLONG last = 0;
+    int delta = 0;
+    bool consumed = false;
+    bool feed(int amount, ULONGLONG now) {
+      if (now - last > 220) { delta = 0; consumed = false; }
+      last = now;
+      if (consumed) return false;
+      delta += amount;
+      if (std::abs(delta) < WHEEL_DELTA) return false;
+      consumed = true;
+      return true;
+    }
+  } tabWheel;
 };
 
 AppState *gApp = nullptr;
@@ -235,6 +252,7 @@ void savePanelGeometry() {
 
 void hidePanel() {
   if (!gApp || !gApp->hwnd) return;
+  gApp->ui.cancelPointer();
   KillTimer(gApp->hwnd, TIMER_BLUR_HIDE);
   KillTimer(gApp->hwnd, TIMER_TOOLTIP);
   gApp->ui.hoverTip.clear();
@@ -282,7 +300,7 @@ float getMonitorDpi(HMONITOR hm, HWND fallbackHwnd) {
 }
 
 void showPanel(bool fromTrigger) {
-  if (!gApp || !gApp->hwnd) return;
+  if (!gApp || !gApp->hwnd || gApp->ui.blurPaused) return;
   KillTimer(gApp->hwnd, TIMER_BLUR_HIDE);
 
   if (IsWindowVisible(gApp->hwnd)) {
@@ -309,6 +327,8 @@ void showPanel(bool fromTrigger) {
   }
   gApp->ui.prevHwnd = prev;
   gApp->ui.context = sys::captureForegroundContext(prev);
+  gApp->tabWheel = {};
+  gApp->ui.quick = gApp->config.defaultQuick;
   gApp->ui.setView(ui::ViewKind::Home);
 
   // Determine target position & DPI-scaled size
@@ -624,9 +644,9 @@ void showTrayMenu() {
     showPanel(false);
   } else if (cmd == ID_TRAY_TOOLS) {
     ShellExecuteW(nullptr, L"open", L"explorer.exe",
-                  (L"\"" + gApp->ui.toolsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                  (L"\"" + gApp->ui.pluginsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
   } else if (cmd == ID_TRAY_RELOAD) {
-    gApp->ui.refreshTools();
+    gApp->ui.refreshPlugins();
   } else if (cmd == ID_TRAY_EXIT) {
     PostQuitMessage(0);
   }
@@ -658,6 +678,18 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_TIMER: {
       if (!gApp) return 0;
+      if (wp == TIMER_GROUP_SCROLL && gApp) {
+        auto &panel=gApp->ui;
+        if (!panel.shortcutsOpen() || panel.groupId(panel.pressedId)<0 || GetCapture()!=hwnd) {
+          KillTimer(hwnd,TIMER_GROUP_SCROLL);
+          return 0;
+        }
+        float limit=std::max(0.f,panel.contentHeight-panel.lastBodyBottom+38.f);
+        float dy=panel.groupY<60 ? -10.f : panel.groupY>panel.lastBodyBottom-22 ? 10.f : 0.f;
+        float next=std::clamp(panel.scrollY+dy,0.f,limit);
+        if (panel.scrollY!=next) { panel.scrollY=next; InvalidateRect(hwnd,nullptr,FALSE); }
+        return 0;
+      }
       if (wp == TIMER_TOAST) {
         KillTimer(hwnd, TIMER_TOAST);
         if (GetTickCount64() >= gApp->ui.toastUntil) {
@@ -700,6 +732,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE: {
       if (!gApp) break;
       if (LOWORD(wp) == WA_INACTIVE) {
+        if (gApp->ui.pointerBusy()) gApp->ui.cancelPointer();
         if (!gApp->ui.pinned && !gApp->ui.blurPaused && gApp->config.hideOnBlur &&
             IsWindowVisible(hwnd)) {
           SetTimer(hwnd, TIMER_BLUR_HIDE, 80, nullptr);
@@ -766,6 +799,28 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEMOVE: {
       if (!gApp) return 0;
+      auto &ui=gApp->ui;
+      if (!ui.rightTarget.empty()) {
+        float limit=5*ui.getDpi()/96.f;
+        if (std::abs(GET_X_LPARAM(lp)-ui.pressPoint.x)>limit ||
+            std::abs(GET_Y_LPARAM(lp)-ui.pressPoint.y)>limit) ui.cancelPointer();
+        return 0;
+      }
+      if (ui.linkId(ui.pressedId)>=0) {
+        float limit=5*ui.getDpi()/96.f;
+        if (std::abs(GET_X_LPARAM(lp)-ui.pressPoint.x)>limit ||
+            std::abs(GET_Y_LPARAM(lp)-ui.pressPoint.y)>limit) ui.linkDragged=true;
+      }
+      if (gApp->ui.groupId(gApp->ui.pressedId)>=0) {
+        auto &panel=gApp->ui;
+        panel.groupY=GET_Y_LPARAM(lp)*96.f/panel.getDpi();
+        if (!panel.draggingGroup && std::fabs(panel.groupY-panel.groupStart)>=4.f) {
+          panel.draggingGroup=true;
+          SetTimer(hwnd,TIMER_GROUP_SCROLL,32,nullptr);
+        }
+        InvalidateRect(hwnd,nullptr,FALSE);
+        return 0;
+      }
       if (!gApp->trackingMouseLeave) {
         TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&tme);
@@ -777,6 +832,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       const auto *h = gApp->ui.hitTest(dipX, dipY);
       std::string nid = (h && !h->disabled) ? h->id : "";
       std::string ntip = h ? h->tooltip : "";
+      int idx=gApp->ui.linkId(nid);
+      if (idx>=0 && idx<(int)gApp->ui.links.items.size())
+        ntip+="\n"+toUtf8(gApp->ui.links.resolve(gApp->ui.links.items[idx]));
       bool needPaint = false;
       if (nid != gApp->ui.hoverId) {
         gApp->ui.hoverId = nid;
@@ -817,23 +875,79 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       break;
     }
 
+    case WM_DROPFILES: {
+      HDROP drop=(HDROP)wp;
+      std::vector<std::wstring> paths;
+      UINT n=DragQueryFileW(drop,0xffffffff,nullptr,0);
+      for (UINT i=0;i<n;++i) {
+        std::wstring path(DragQueryFileW(drop,i,nullptr,0)+1,0);
+        path.resize(DragQueryFileW(drop,i,path.data(),(UINT)path.size()));
+        if (!path.empty()) paths.push_back(path);
+      }
+      DragFinish(drop);
+      if (gApp && gApp->ui.shortcutsOpen() && !paths.empty()) gApp->ui.addLinks(paths);
+      return 0;
+    }
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP: {
+      if (!gApp || gApp->ui.view!=ui::ViewKind::Home) break;
+      auto &panel=gApp->ui;
+      if (panel.blurPaused || !panel.pressedId.empty() || (wp&MK_LBUTTON)) {
+        panel.cancelPointer();
+        return 0;
+      }
+      POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+      float scale=panel.getDpi()/96.f;
+      auto target=panel.secondaryAt(pt.x/scale,pt.y/scale);
+      if (msg==WM_RBUTTONDOWN) {
+        KillTimer(hwnd,TIMER_TOOLTIP);
+        panel.hoverTip.clear();
+        panel.showHoverTip=false;
+        panel.rightTarget=target;
+        panel.pressPoint=pt;
+        if (!target.empty()) SetCapture(hwnd);
+        return 0;
+      }
+      bool click=!target.empty() && panel.rightTarget==target && GetCapture()==hwnd &&
+                 std::abs(pt.x-panel.pressPoint.x)<=5*scale && std::abs(pt.y-panel.pressPoint.y)<=5*scale;
+      panel.cancelPointer();
+      if (!click) return 0;
+      if (target=="blank") panel.switchTab(!panel.quick);
+      else if (target=="hdr_reload") panel.openDirectory(panel.quick?panel.links.dir:panel.pluginsDir);
+      else if (target.rfind("title:",0)==0) panel.groupMenu(toWide(target.substr(6)));
+      else panel.linkMenu(panel.linkId(target));
+      return 0;
+    }
     case WM_LBUTTONDOWN: {
       if (!gApp) return 0;
+      if (gApp->ui.blurPaused || !gApp->ui.rightTarget.empty() || (wp&MK_RBUTTON)) {
+        gApp->ui.cancelPointer();
+        return 0;
+      }
+      gApp->ui.pressPoint={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+      gApp->ui.linkDragged=false;
       KillTimer(hwnd, TIMER_TOOLTIP);
       gApp->ui.hoverTip.clear();
       gApp->ui.showHoverTip = false;
-      SetFocus(hwnd);
+      if (gApp->ui.shortcutsOpen() && !gApp->ui.edits.empty()) SetFocus(gApp->ui.edits[0].hwnd);
+      else SetFocus(hwnd);
       float scale = gApp->ui.getDpi() / 96.f;
       float dipX = GET_X_LPARAM(lp) / scale;
       float dipY = GET_Y_LPARAM(lp) / scale;
       const auto *h = gApp->ui.hitTest(dipX, dipY);
       gApp->ui.pressedId = (h && !h->disabled) ? h->id : "";
       if (!gApp->ui.pressedId.empty()) SetCapture(hwnd);
+      if (gApp->ui.groupId(gApp->ui.pressedId)>=0) {
+        gApp->ui.groupStart=gApp->ui.groupY=dipY;
+        gApp->ui.draggingGroup=false;
+      }
       return 0;
     }
 
     case WM_LBUTTONUP: {
       if (!gApp) return 0;
+      bool dragged=gApp->ui.draggingGroup;
+      bool linkDragged=gApp->ui.linkDragged;
       std::string pid = std::move(gApp->ui.pressedId);
       gApp->ui.pressedId.clear();
       if (GetCapture() == hwnd) ReleaseCapture();
@@ -842,20 +956,61 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         float dipX = GET_X_LPARAM(lp) / scale;
         float dipY = GET_Y_LPARAM(lp) / scale;
         const auto *h = gApp->ui.hitTest(dipX, dipY);
-        if (h && !h->disabled && h->id == pid) {
+        if (gApp->ui.groupId(pid)>=0) {
+          RECT rc{};
+          GetClientRect(hwnd,&rc);
+          if (dragged && dipX>=0 && dipX<rc.right/scale)
+            gApp->ui.dropGroup(gApp->ui.groupId(pid),dipY);
+          return 0;
+        }
+        if (h && h->id!=pid && gApp->ui.shortcutsOpen()) {
+          gApp->ui.moveLink(gApp->ui.linkId(pid),gApp->ui.linkId(h->id));
+          return 0;
+        }
+        if (!linkDragged && h && !h->disabled && h->id == pid) {
           gApp->ui.handleClick(dipX, dipY);
         }
       }
       return 0;
     }
 
+    case WM_CANCELMODE:
+      if (gApp && gApp->ui.pointerBusy()) gApp->ui.cancelPointer();
+      break;
     case WM_CAPTURECHANGED: {
-      if (gApp) gApp->ui.pressedId.clear();
+      KillTimer(hwnd,TIMER_GROUP_SCROLL);
+      if (gApp) {
+        gApp->ui.pressedId.clear();
+        gApp->ui.rightTarget.clear();
+        gApp->ui.linkDragged=false;
+        gApp->ui.groupY=-1;
+        gApp->ui.draggingGroup=false;
+        InvalidateRect(hwnd,nullptr,FALSE);
+      }
       return 0;
     }
 
+    case WM_MOUSEHWHEEL:
     case WM_MOUSEWHEEL: {
       if (!gApp) return 0;
+      auto &panel = gApp->ui;
+      if (panel.pointerBusy() || panel.blurPaused || (GET_KEYSTATE_WPARAM(wp)&(MK_LBUTTON|MK_RBUTTON))) return 0;
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &pt);
+      RECT client{};
+      GetClientRect(hwnd, &client);
+      bool horizontal = msg == WM_MOUSEHWHEEL;
+      bool header = pt.y < 38.f * panel.getDpi() / 96.f;
+      if (panel.view == ui::ViewKind::Home && (horizontal || header) &&
+          PtInRect(&client,pt) && panel.renameIndex < 0 && !panel.blurPaused &&
+          panel.pressedId.empty() && !(GET_KEYSTATE_WPARAM(wp) & (MK_CONTROL|MK_LBUTTON))) {
+        if (gApp->tabWheel.feed(GET_WHEEL_DELTA_WPARAM(wp), GetTickCount64())) {
+          KillTimer(hwnd,TIMER_TOOLTIP);
+          panel.switchTab(!panel.quick);
+        }
+        return 0;
+      }
+      if (horizontal) return 0;
       KillTimer(hwnd, TIMER_TOOLTIP);
       gApp->ui.hoverTip.clear();
       gApp->ui.showHoverTip = false;
@@ -876,7 +1031,8 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND: {
       if (gApp && HIWORD(wp) == EN_CHANGE && lp) {
-        gApp->ui.updateEditScrollBar((HWND)lp);
+        if (gApp->ui.shortcutsOpen()) gApp->ui.editChanged((HWND)lp);
+        else gApp->ui.updateEditScrollBar((HWND)lp);
       }
       return 0;
     }
@@ -895,6 +1051,10 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYDOWN: {
       if (!gApp) break;
       UINT vk = (UINT)wp;
+      if (vk==VK_ESCAPE && gApp->ui.pointerBusy()) {
+        gApp->ui.cancelPointer();
+        return 0;
+      }
       if (gApp->ui.recordingHotkey) {
         if (vk == VK_ESCAPE) {
           KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
@@ -1031,8 +1191,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 // ============================================================================
 int runSelfTests() {
   std::wstring baseDir = sys::getExeDir();
-  std::wstring toolsDir = baseDir + L"\\tools";
-  std::wstring cacheDir = sys::getCacheDir();
+  std::wstring pluginsDir = baseDir + L"\\data\\plugins";
+  std::wstring cacheDir = baseDir + L"\\build_cache";
+  CreateDirectoryW(cacheDir.c_str(),nullptr);
   std::wstring logPath = baseDir + L"\\build_cache\\test-result.txt";
 
   std::string log;
@@ -1040,17 +1201,17 @@ int runSelfTests() {
     log += line + "\n";
   };
 
-  auto tools = loadAllTools(toolsDir, cacheDir);
-  emit("[TEST] Loaded " + std::to_string(tools.size()) + " plugins from tools/");
-  if (tools.size() < 5) {
-    emit("[FAIL] Expected at least 5 built-in plugins, got " + std::to_string(tools.size()));
+  auto plugins = loadAllPlugins(pluginsDir, cacheDir);
+  emit("[TEST] Loaded " + std::to_string(plugins.size()) + " plugins from data/plugins/");
+  if (plugins.size() < 8) {
+    emit("[FAIL] Expected at least 8 built-in plugins, got " + std::to_string(plugins.size()));
     writeFileUtf8(logPath, log);
     return 1;
   }
 
   std::set<std::string> ids;
-  for (auto &t : tools) ids.insert(t.manifest.id);
-  const char *expected[] = {"color-picker", "dissolve-folder", "filter-files", "open-install-dir", "quick-extract"};
+  for (auto &t : plugins) ids.insert(t.manifest.id);
+  const char *expected[] = {"color-picker", "dissolve-folder", "filter-files", "open-install-dir", "quick-extract", "copy-file-path", "obsidian-clear-format", "swap-filenames"};
   for (const char *eid : expected) {
     if (!ids.count(eid)) {
       emit(std::string("[FAIL] Missing built-in plugin: ") + eid);
@@ -1058,14 +1219,14 @@ int runSelfTests() {
       return 1;
     }
   }
-  emit("[PASS] All 5 built-in plugins parsed & passed schema validation");
+  emit("[PASS] All 8 built-in plugins parsed & passed schema validation");
 
   // 1. Test QuickJS ES Module async execution + view_kv + context + inputs
   js::RuntimeHostCallbacks cb;
-  Tool kvTool;
-  kvTool.manifest.id = "kv-test";
-  kvTool.manifest.name = "KV Test";
-  kvTool.code = R"(
+  Plugin kvPlugin;
+  kvPlugin.manifest.id = "kv-test";
+  kvPlugin.manifest.name = "KV Test";
+  kvPlugin.code = R"(
     export async function run({ context, inputs }) {
       const len = context.selection.length;
       return {
@@ -1087,7 +1248,7 @@ int runSelfTests() {
   sc.selection = "Hello SnapKit";
   std::map<std::string, Json> inps;
   inps["mode"] = Json::makeStr("fast");
-  SnapResult kvRes = js::executePlugin(kvTool, sc, inps, cb);
+  SnapResult kvRes = js::executePlugin(kvPlugin, sc, inps, cb);
   if (!kvRes.ok || kvRes.output.type != "view_kv" || kvRes.output.kvItems.size() != 3 ||
       kvRes.output.kvItems[1].value != "13" || kvRes.output.kvItems[2].value != "fast") {
     emit("[FAIL] ES Module view_kv test failed: ok=" + std::to_string(kvRes.ok) + " msg=" + kvRes.message);
@@ -1097,10 +1258,10 @@ int runSelfTests() {
   emit("[PASS] QuickJS-NG ES Module async + view_kv + context/inputs verified");
 
   // 2. Test QuickJS permission denial & grant + fs.listDir
-  Tool permTool;
-  permTool.manifest.id = "perm-test";
-  permTool.manifest.name = "Perm Test";
-  permTool.code = R"(
+  Plugin permPlugin;
+  permPlugin.manifest.id = "perm-test";
+  permPlugin.manifest.name = "Perm Test";
+  permPlugin.code = R"(
     export async function run({ context, api }) {
       const ok = await api.fs.exists(context.explorerDir);
       const list = await api.fs.listDir(context.explorerDir);
@@ -1108,9 +1269,9 @@ int runSelfTests() {
     }
   )";
   SnapContext psc;
-  psc.explorerDir = toUtf8(toolsDir);
+  psc.explorerDir = toUtf8(pluginsDir);
   psc.hasExplorerDir = true;
-  SnapResult denied = js::executePlugin(permTool, psc, {}, cb);
+  SnapResult denied = js::executePlugin(permPlugin, psc, {}, cb);
   if (denied.ok) {
     emit("[FAIL] Expected permission denial without fs.read");
     writeFileUtf8(logPath, log);
@@ -1118,8 +1279,8 @@ int runSelfTests() {
   }
   emit("[PASS] Permission denial enforced: " + denied.message);
 
-  permTool.manifest.permissions.insert("fs");
-  SnapResult granted = js::executePlugin(permTool, psc, {}, cb);
+  permPlugin.manifest.permissions.insert("fs");
+  SnapResult granted = js::executePlugin(permPlugin, psc, {}, cb);
   if (!granted.ok || granted.output.message.find("exists=true,count=") != 0) {
     emit("[FAIL] Expected exists=true with fs, got ok=" + std::to_string(granted.ok) + " msg=" + granted.message);
     writeFileUtf8(logPath, log);
@@ -1147,6 +1308,7 @@ int runSelfTests() {
   // 4. Test Config::save / Config::load round-trip (including hasPos)
   std::wstring tmpCfg = cacheDir + L"\\test-config.json";
   Config cOut;
+  cOut.defaultQuick = true;
   cOut.hotkey = "Ctrl";
   cOut.launchAtStartup = true;
   cOut.hasPos = true;
@@ -1155,13 +1317,17 @@ int runSelfTests() {
   cOut.save(tmpCfg);
   Config cIn = Config::load(tmpCfg);
   DeleteFileW(tmpCfg.c_str());
-  if (cIn.hotkey != "Ctrl" || !cIn.launchAtStartup || !cIn.hasPos ||
+  if (!cIn.defaultQuick || cIn.hotkey != "Ctrl" || !cIn.launchAtStartup || !cIn.hasPos ||
       cIn.panelX != 420 || cIn.panelY != 260) {
     emit("[FAIL] Config save/load round-trip failed");
     writeFileUtf8(logPath, log);
     return 1;
   }
-  emit("[PASS] Config save/load round-trip verified");
+  std::string preserved;
+  if (!writeFileUtf8(tmpCfg,"{bad") || Config::load(tmpCfg).save(tmpCfg) ||
+      !readFileUtf8(tmpCfg,preserved) || preserved!="{bad") return 31;
+  DeleteFileW(tmpCfg.c_str());
+  emit("[PASS] Config round-trip and malformed settings preservation");
 
   // 5. Test execHidden concurrent stdout + >8KB stderr without pipe deadlock
   sys::ExecResult er = sys::execHidden(
@@ -1201,7 +1367,7 @@ int runSelfTests() {
 
   // 7. Test checkRequirements("folders") rejects plain files & accepts directories
   {
-    Tool ft;
+    Plugin ft;
     ft.manifest.require.push_back("folders");
     SnapContext fctx;
     fctx.files.push_back(toUtf8(baseDir + L"\\PLUGIN_SPEC.md"));
@@ -1211,7 +1377,7 @@ int runSelfTests() {
       writeFileUtf8(logPath, log);
       return 1;
     }
-    fctx.files.push_back(toUtf8(toolsDir));
+    fctx.files.push_back(toUtf8(pluginsDir));
     auto [okDir, msgDir] = checkRequirements(ft, fctx);
     if (!okDir) {
       emit("[FAIL] require:folders should accept directory");
@@ -1236,6 +1402,60 @@ int runSelfTests() {
     emit("[PASS] parseHexColor (#RGB / #RRGGBB / invalid fallback) verified");
   }
 
+  // Use a private scratch directory; never write to the user's shortcut list.
+  auto scratch=cacheDir+L"\\shortcut-test-"+std::to_wstring(GetCurrentProcessId());
+  ui::ShortcutStore store, reload;
+  bool passed=CreateDirectoryW(scratch.c_str(),nullptr) && store.load(scratch);
+  if (passed) {
+    auto local=store.make(baseDir+L"\\SnapKit.exe");
+    auto external=store.make(baseDir+L"\\data\\plugins");
+    external.name="插件目录";
+    passed=external.matches(L"插件") && local.matches(L"snap") &&
+           store.commit({external,local}) && reload.load(scratch) &&
+           reload.items.size()==2 && reload.items[0].name=="插件目录" &&
+           reload.resolve(reload.items[1])==baseDir+L"\\SnapKit.exe";
+    if (!passed) emit("[FAIL] create or resolve");
+    auto first=reload.items;
+    if (passed) {
+      auto copy=store.make(reload.disk(first[1]));
+      copy.name="副本";
+      passed=reload.commit({first[1],first[0],copy}) && store.load(scratch) &&
+             store.items.size()==3 && store.items[0].name=="SnapKit" &&
+             store.items[2].name=="副本" && store.commit({});
+      if (!passed) emit("[FAIL] copy or cleanup");
+    }
+    if (passed) {
+      passed=store.commit({local});
+      if (!passed || store.items.empty()) return 34;
+      auto f=store.disk(store.items[0]);
+      unsigned retries=0;
+      auto replaceTestFile=[&]() {
+        if (writeFileUtf8(f,"external replacement")) return true;
+        DWORD err=GetLastError();
+        ++retries;
+        emit("[INFO] Test link replacement retry, Windows error "+std::to_string(err));
+        SetLastError(err);
+        return false;
+      };
+      passed=store.retryLocal(replaceTestFile) && !store.commit({}) &&
+             readFileUtf8(f,preserved) && preserved=="external replacement";
+      if (!passed) emit("[FAIL] changed link protection");
+      store.deleteLocal(f.c_str());
+    }
+    std::string raw;
+    passed=passed && store.retryLocal([&]{return writeFileUtf8(store.file,"{bad");}) && !store.publish("[]") && !reload.load(scratch) &&
+           !reload.commit({}) && readFileUtf8(store.file,raw) && raw=="{bad";
+    DeleteFileW(store.file.c_str());
+    RemoveDirectoryW(store.dir.c_str());
+    RemoveDirectoryW((scratch+L"\\data").c_str());
+    RemoveDirectoryW(scratch.c_str());
+  }
+  if (!passed) {
+    emit("[FAIL] Shortcut storage");
+    writeFileUtf8(logPath,log);
+    return 1;
+  }
+  emit("[PASS] Shortcut paths, order, search, corrupt-file protection");
   emit("[ALL TESTS PASSED]");
   writeFileUtf8(logPath, log);
   return 0;
@@ -1249,12 +1469,13 @@ int runSmokeTest(HINSTANCE hInst) {
 
   std::wstring baseDir = sys::getExeDir();
   app.ui.baseDir = baseDir;
-  app.ui.toolsDir = baseDir + L"\\tools";
-  app.ui.configPath = baseDir + L"\\config.json";
+  // Shortcut mutations below use only the isolated test directory.
+  app.ui.pluginsDir = baseDir + L"\\data\\plugins";
+  app.ui.configPath = baseDir + L"\\data\\config.json";
   app.ui.cacheDir = sys::getCacheDir();
   app.ui.config = &app.config;
   app.config = Config::load(app.ui.configPath);
-  app.ui.refreshTools();
+  app.ui.refreshPlugins();
 
   WNDCLASSEXW wc{sizeof(wc)};
   wc.lpfnWndProc = mainWndProc;
@@ -1269,7 +1490,242 @@ int runSmokeTest(HINSTANCE hInst) {
   if (!hwnd) return 1;
   app.hwnd = hwnd;
   app.ui.hwnd = hwnd;
+  const UINT dpi=GetDpiForWindow(hwnd);
+  auto resizePanel=[&](int width) {
+    SetWindowPos(hwnd,nullptr,0,0,MulDiv(width,dpi,96),MulDiv(320,dpi,96),
+                 SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER);
+    app.ui.paint();
+  };
+  resizePanel(328);
+  if (app.ui.hits.empty()) return 2;
+  // Exercise mutations with a private file, never the user's shortcut directory.
+  auto scratch=baseDir+L"\\build_cache\\panel-test-"+std::to_wstring(GetCurrentProcessId());
+  CreateDirectoryW((baseDir+L"\\build_cache").c_str(),nullptr);
+  if (!CreateDirectoryW(scratch.c_str(),nullptr) || !app.ui.links.load(scratch)) return 7;
+  app.ui.addLinks({baseDir+L"\\SnapKit.exe",app.ui.pluginsDir,app.ui.pluginsDir});
+  if (app.ui.links.items.size()!=2) return 8;
+  app.ui.moveLink(1,0);
+  app.ui.renameIndex=0;
+  app.ui.query=L"测试插件目录";
+  app.ui.finishRename();
+  if (!app.ui.links.load(scratch) || app.ui.links.items.size()!=2 ||
+      app.ui.links.items[0].name!="测试插件目录" ||
+      app.ui.links.resolve(app.ui.links.items[0])!=app.ui.pluginsDir) return 9;
+  app.ui.toastMsg.clear();
+  app.ui.switchTab(true);
   app.ui.paint();
+  if (app.ui.edits.empty() || app.ui.icons.cache.size()!=2) return 3;
+  for (auto &icon:app.ui.icons.cache) if (icon.second.data.empty()) return 19;
+  SetWindowTextW(app.ui.edits.front().hwnd,L"插件");
+  app.ui.paint();
+  if (app.ui.query!=L"插件") return 4;
+  int matches=0;
+  for (auto &hit:app.ui.hits) if (app.ui.linkId(hit.id)>=0) ++matches;
+  if (matches!=1 || !app.ui.goBack() || !app.ui.query.empty()) return 5;
+  app.ui.removeLink(0);
+  if (!app.ui.links.load(scratch) || app.ui.links.items.size()!=1 ||
+      app.ui.links.items[0].name!="SnapKit") return 10;
+  auto &store=app.ui.links;
+  auto work=store.dir+L"\\工作", dev=store.dir+L"\\开发", empty=store.dir+L"\\空组";
+  auto nested=work+L"\\二级";
+  auto copy=[&](const std::wstring &to){
+    return CopyFileW(store.disk(store.items.front()).c_str(),to.c_str(),TRUE)!=FALSE;
+  };
+  if (!store.folder(work) || !store.folder(dev) || !store.folder(empty) || !store.folder(nested) ||
+      !copy(work+L"\\示例.lnk") || !copy(dev+L"\\示例.lnk") || !copy(nested+L"\\忽略.lnk") ||
+      !writeFileUtf8(store.file,"[\"SnapKit.lnk\"]") || !store.load(scratch) ||
+      store.groups.size()!=3 || store.items.size()!=3 || !store.items.front().group.empty()) return 22;
+  app.ui.toastMsg.clear();
+  app.ui.paint();
+  if (app.ui.groupRows.size()!=2) return 23;
+  auto a=app.ui.groupRows[0], b=app.ui.groupRows[1];
+  auto wanted=store.groups[b.index];
+  app.ui.scrollY=10000;
+  app.ui.paint();
+  if (app.ui.groupRows.empty() || app.ui.groupRows.back().top>=app.ui.lastBodyBottom) return 32;
+  app.ui.scrollY=0;
+  app.ui.paint();
+  auto point=[&](float y){return MAKELPARAM(MulDiv(230,dpi,96),MulDiv((int)y,dpi,96));};
+  auto caption=app.ui.titleAt(19,a.top+7);
+  auto common=app.ui.titleAt(19,57);
+  if (!caption || caption->group!=store.groups[a.index] || !common || !common->group.empty() ||
+      app.ui.titleAt(230,a.top+7)) return 35;
+  auto fullRow=app.ui.hitTest(230,a.top+7);
+  if (!fullRow || app.ui.groupId(fullRow->id)!=a.index) return 36;
+  auto rightClick=[&](LPARAM pos) {
+    SendMessageW(hwnd,WM_RBUTTONDOWN,MK_RBUTTON,pos);
+    SendMessageW(hwnd,WM_RBUTTONUP,0,pos);
+  };
+  // A release without its original press must not be a menu or switch.
+  auto title=MAKELPARAM(MulDiv(19,dpi,96),MulDiv(int(a.top+7),dpi,96));
+  auto blank=point(a.top+7);
+  SendMessageW(hwnd,WM_RBUTTONUP,0,blank);
+  if (!app.ui.quick) return 50;
+  SendMessageW(hwnd,WM_RBUTTONDOWN,MK_RBUTTON,title);
+  if (app.ui.rightTarget!="title:"+toUtf8(store.groups[a.index])) return 51;
+  SendMessageW(hwnd,WM_RBUTTONUP,0,blank);
+  if (!app.ui.quick || app.ui.pointerBusy()) return 52;
+  SendMessageW(hwnd,WM_RBUTTONDOWN,MK_RBUTTON,blank);
+  SendMessageW(hwnd,WM_MOUSEMOVE,MK_RBUTTON,point(b.top+7));
+  SendMessageW(hwnd,WM_RBUTTONUP,0,blank);
+  if (!app.ui.quick || app.ui.pointerBusy()) return 53;
+  // Both possible orders of a two-button chord cancel the gesture.
+  SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,blank);
+  SendMessageW(hwnd,WM_MOUSEMOVE,MK_LBUTTON,point(b.top+7));
+  SendMessageW(hwnd,WM_RBUTTONDOWN,MK_LBUTTON|MK_RBUTTON,blank);
+  SendMessageW(hwnd,WM_LBUTTONUP,MK_RBUTTON,point(b.top+7));
+  SendMessageW(hwnd,WM_RBUTTONUP,0,blank);
+  if (!app.ui.quick || store.groups[b.index]!=wanted || app.ui.pointerBusy()) return 54;
+  SendMessageW(hwnd,WM_RBUTTONDOWN,MK_RBUTTON,blank);
+  SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON|MK_RBUTTON,blank);
+  SendMessageW(hwnd,WM_RBUTTONUP,MK_LBUTTON,blank);
+  SendMessageW(hwnd,WM_LBUTTONUP,0,blank);
+  if (!app.ui.quick || app.ui.pointerBusy() || GetCapture()==hwnd) return 55;
+  for (int cancel=0;cancel<4;++cancel) {
+    SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,blank);
+    SendMessageW(hwnd,WM_MOUSEMOVE,MK_LBUTTON,point(b.top+7));
+    SendMessageW(hwnd,WM_MOUSEWHEEL,MAKEWPARAM(0,-WHEEL_DELTA),0);
+    if (app.ui.scrollY!=0 || !app.ui.draggingGroup) return 56;
+    if (cancel==0) SendMessageW(hwnd,WM_KEYDOWN,VK_ESCAPE,0);
+    if (cancel==1) SendMessageW(hwnd,WM_CANCELMODE,0,0);
+    if (cancel==2) ReleaseCapture();
+    if (cancel==3) SendMessageW(hwnd,WM_ACTIVATE,WA_INACTIVE,0);
+    SendMessageW(hwnd,WM_LBUTTONUP,0,point(b.top+7));
+    if (store.groups[b.index]!=wanted || app.ui.pointerBusy() || app.ui.draggingGroup ||
+        GetCapture()==hwnd) return 57;
+  }
+  rightClick(blank);
+  if (app.ui.quick) return 37;
+  app.ui.paint();
+  rightClick(MAKELPARAM(MulDiv(8,dpi,96),MulDiv(210,dpi,96)));
+  if (!app.ui.quick) return 38;
+  app.ui.paint();
+  SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point(a.top+6));
+  SendMessageW(hwnd,WM_LBUTTONUP,0,point(a.top+6));
+  if (store.groups[b.index]!=wanted) return 33;
+  SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,point(a.top+6));
+  SendMessageW(hwnd,WM_MOUSEMOVE,MK_LBUTTON,point(b.top+6));
+  app.ui.paint();
+  SendMessageW(hwnd,WM_LBUTTONUP,0,point(b.top+6));
+  if (!store.load(scratch) || store.items[1].group!=wanted || store.items[0].name!="SnapKit") return 24;
+  app.ui.removeLink(0);
+  app.ui.toastMsg.clear();
+  app.ui.paint();
+  if (app.ui.groupRows.size()!=2 || app.ui.groupRows[0].top!=50.f) return 25;
+  SetWindowTextW(app.ui.edits.front().hwnd,L"示例");
+  app.ui.paint();
+  int groupedHits=0;
+  for (auto &hit:app.ui.hits) if (app.ui.linkId(hit.id)>=0) ++groupedHits;
+  if (groupedHits!=2 || !app.ui.groupRows.empty() || !app.ui.goBack()) return 28;
+  auto extra=store.dir+L"\\01追加";
+  if (!store.folder(extra) || !store.load(scratch) || store.groups.back()!=L"01追加") return 29;
+  RemoveDirectoryW(extra.c_str());
+  if (!store.load(scratch) || store.groups.size()!=3) return 30;
+  auto renamed=store.items;
+  renamed[0].name="改名";
+  if (!store.commit(renamed) || !store.load(scratch) || store.items.size()!=2 ||
+      store.items[1].name!="示例" || store.items[0].group!=wanted) return 26;
+  auto other=store.disk(store.items[1]);
+  if (!store.commit({store.items[1]}) || !store.exists(other) || !store.load(scratch) ||
+      store.groups.size()!=3 || store.items.size()!=1) return 27;
+  // Verify the native submenu, including disabled current group and hidden empty folders.
+  auto indexOf=[&](const std::wstring &g) {
+    return int(std::find(store.groups.begin(),store.groups.end(),g)-store.groups.begin())+1;
+  };
+  auto menu=app.ui.makeLinkMenu(store.items[0].group);
+  auto sub=GetSubMenu(menu,3);
+  UINT state=GetMenuState(sub,indexOf(store.items[0].group),MF_BYPOSITION);
+  bool menuOK=sub && GetMenuItemCount(sub)==4 && (state&MF_CHECKED) && (state&MF_GRAYED) &&
+      !(GetMenuState(sub,indexOf(L"空组"),MF_BYPOSITION)&MF_GRAYED);
+  DestroyMenu(menu);
+  if (!menuOK) return 39;
+  auto original=store.items[0];
+  auto existing=store.disk(original);
+  auto originalGroup=original.group;
+  app.ui.addLinks({app.ui.pluginsDir},-1,L"空组");
+  if (!store.load(scratch) || store.items.size()!=2 || !store.exists(empty+L"\\plugins.lnk")) return 40;
+  int id=store.items[0].group==L"空组"?0:1;
+  std::string bytes;
+  if (!readFileUtf8(store.disk(store.items[id]),bytes)) return 41;
+  // Simulate an external order edit, verify the physical move rolls back.
+  auto savedOrder=store.loadedOrder;
+  if (!writeFileUtf8(store.file,"[]") || store.transfer(id,L"") ||
+      !store.exists(empty+L"\\plugins.lnk") || !writeFileUtf8(store.file,savedOrder)) return 42;
+  if (!store.transfer(id,L"") || !store.items[0].group.empty() ||
+      store.exists(empty+L"\\plugins.lnk") || store.transfer(0,L"..")) return 43;
+  if (!store.transfer(0,originalGroup) || !store.load(scratch) ||
+      store.items[1].filename!=L"plugins.lnk" || store.disk(store.items[0])!=existing) return 44;
+  std::string after;
+  if (!readFileUtf8(store.disk(store.items[1]),after) || after!=bytes) return 45;
+  if (!store.transfer(1,L"空组")) return 46;
+  auto conflict=store.items;
+  id=conflict[0].group==L"空组"?0:1;
+  conflict[id].name="示例";
+  if (!store.commit(conflict) || !store.transfer(id,originalGroup) || !store.load(scratch) ||
+      store.items[1].filename!=L"示例 (2).lnk" || !store.exists(existing)) return 47;
+  app.ui.switchTab(true);
+  app.ui.toastMsg.clear();
+  app.ui.paint();
+  auto cell=[&](int id) {
+    for (auto &hit:app.ui.hits) if (app.ui.linkId(hit.id)==id)
+      return MAKELPARAM(MulDiv(int(hit.rc.left+10),dpi,96),MulDiv(int(hit.rc.top+10),dpi,96));
+    return LPARAM(0);
+  };
+  auto start=cell(0), finish=cell(1);
+  if (!start || !finish) return 48;
+  SendMessageW(hwnd,WM_RBUTTONDOWN,MK_RBUTTON,start);
+  if (app.ui.rightTarget!="link:0") return 58;
+  SendMessageW(hwnd,WM_CANCELMODE,0,0);
+  SendMessageW(hwnd,WM_RBUTTONUP,0,blank);
+  if (!app.ui.quick || app.ui.pointerBusy()) return 59;
+  SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,start);
+  SendMessageW(hwnd,WM_MOUSEMOVE,MK_LBUTTON,finish);
+  if (!app.ui.linkDragged) return 60;
+  SendMessageW(hwnd,WM_KEYDOWN,VK_ESCAPE,0);
+  SendMessageW(hwnd,WM_LBUTTONUP,0,finish);
+  if (store.items[0].filename!=L"示例.lnk") return 61;
+  SendMessageW(hwnd,WM_LBUTTONDOWN,MK_LBUTTON,start);
+  SendMessageW(hwnd,WM_MOUSEMOVE,MK_LBUTTON,finish);
+  SendMessageW(hwnd,WM_LBUTTONUP,0,finish);
+  if (!store.load(scratch) || store.items[0].filename!=L"示例 (2).lnk") return 49;
+  if (!app.ui.links.commit({})) return 18;
+  store.deleteLocal((nested+L"\\忽略.lnk").c_str());
+  for (auto &path:{nested,empty,work,dev}) RemoveDirectoryW(path.c_str());
+  DeleteFileW(app.ui.links.file.c_str());
+  RemoveDirectoryW(app.ui.links.dir.c_str());
+  RemoveDirectoryW((scratch+L"\\data").c_str());
+  RemoveDirectoryW(scratch.c_str());
+  app.ui.switchTab(false);
+  resizePanel(280);
+  auto tab=app.ui.hitTest(88,18);
+  if (!tab || tab->id!="tab_quick") return 6;
+  auto buttonX = [&](const std::string &id) {
+    for (const auto &h : app.ui.hits) if (h.id==id) return h.rc.left;
+    return -1.f;
+  };
+  float addX=buttonX("hdr_create");
+  if (buttonX("hdr_reload")<96 || buttonX("hdr_reload")>=addX) return 11;
+  POINT pt{MulDiv(72,dpi,96),MulDiv(18,dpi,96)};
+  ClientToScreen(hwnd,&pt);
+  auto pos=MAKELPARAM(pt.x,pt.y);
+  SendMessageW(hwnd,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),pos);
+  app.ui.paint();
+  if (!app.ui.quick || buttonX("hdr_create")!=addX || buttonX("hdr_reload")!=addX-30.f) return 12;
+  app.tabWheel={};
+  SendMessageW(hwnd,WM_MOUSEHWHEEL,MAKEWPARAM(0,60),pos);
+  if (!app.ui.quick) return 13;
+  SendMessageW(hwnd,WM_MOUSEHWHEEL,MAKEWPARAM(0,60),pos);
+  if (app.ui.quick) return 14;
+  app.ui.paint();
+  rightClick(MAKELPARAM(MulDiv(8,dpi,96),MulDiv(210,dpi,96)));
+  if (!app.ui.quick) return 15;
+  AppState::TabWheel burst;
+  if (!burst.feed(120,500) || burst.feed(120,620) || !burst.feed(-120,920)) return 16;
+  app.ui.switchTab(false);
+  app.ui.setView(ui::ViewKind::Settings);
+  app.ui.scrollY=app.config.mouseTrigger=="none" ? 168.f : 212.f;
+  app.ui.paint();
+  if (buttonX("set_default")<0 || buttonX("set_data")<0) return 17;
   app.ui.renderer.releaseTarget();
   sys::trimWorkingSet();
   DestroyWindow(hwnd);
@@ -1285,13 +1741,13 @@ int runSmokeTest(HINSTANCE hInst) {
 // ============================================================================
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
   std::wstring args = cmdLine ? cmdLine : L"";
-  if (args.find(L"--test") != std::wstring::npos) {
-    return runSelfTests();
+  if (args==L"--migrate" || args==L"--test" || args==L"--smoke") {
+    CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    bool ok=ui::prepareData(sys::getExeDir());
+    int rc=!ok ? 21 : args==L"--test" ? runSelfTests() : args==L"--smoke" ? runSmokeTest(hInst) : 0;
+    CoUninitialize();
+    return rc;
   }
-  if (args.find(L"--smoke") != std::wstring::npos) {
-    return runSmokeTest(hInst);
-  }
-
   HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\SnapKit_SingleInstance_v2");
   if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     CloseHandle(hMutex);
@@ -1300,6 +1756,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+  if (!ui::prepareData(sys::getExeDir())) {
+    MessageBoxW(nullptr,L"无法初始化数据目录。请检查写入权限和旧版数据，原文件已保留。",L"SnapKit",MB_ICONERROR);
+    CoUninitialize();
+    return 21;
+  }
   INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
   InitCommonControlsEx(&icc);
 
@@ -1310,8 +1771,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
   std::wstring baseDir = sys::getExeDir();
   app.ui.baseDir = baseDir;
-  app.ui.toolsDir = baseDir + L"\\tools";
-  app.ui.configPath = baseDir + L"\\config.json";
+  app.ui.links.load(baseDir);
+  app.ui.pluginsDir = baseDir + L"\\data\\plugins";
+  app.ui.configPath = baseDir + L"\\data\\config.json";
   app.ui.cacheDir = sys::getCacheDir();
   app.ui.config = &app.config;
 
@@ -1320,14 +1782,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     app.config.launchAtStartup = true;
     app.config.save(app.ui.configPath);
   }
-  sys::syncStartupShortcut(app.config.launchAtStartup);
+  if (!app.config.unreadable) sys::syncStartupShortcut(app.config.launchAtStartup);
+  else MessageBoxW(nullptr,L"无法读取 data\\config.json，已保留原文件。本次使用默认设置，请修复配置后重新启动。",L"SnapKit",MB_ICONWARNING);
   updateParsedHotkey();
-  app.ui.refreshTools();
+  app.ui.refreshPlugins();
 
   app.ui.onHidePanel = []() { hidePanel(); };
   app.ui.onConfigChanged = []() {
     updateParsedHotkey();
-    sys::syncStartupShortcut(gApp->config.launchAtStartup);
+    if (!gApp->config.unreadable) sys::syncStartupShortcut(gApp->config.launchAtStartup);
   };
   app.ui.onHotkeyRecordingChanged = [](bool rec) {
     if (!rec && gApp) {
@@ -1378,8 +1841,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    // A focused shortcut search edit may consume wheel messages.
+    if ((msg.message==WM_MOUSEHWHEEL || msg.message==WM_MOUSEWHEEL) &&
+        app.ui.shortcutsOpen() && IsChild(hwnd,msg.hwnd)) {
+      SendMessageW(hwnd,msg.message,msg.wParam,msg.lParam);
+      continue;
+    }
     // Allow Escape/Ctrl+A/Enter inside child EDIT controls to behave cleanly
     if (msg.message == WM_KEYDOWN && msg.hwnd != hwnd && IsChild(hwnd, msg.hwnd)) {
+      if (msg.wParam==VK_RETURN && app.ui.pointerBusy()) continue;
+      if (msg.wParam==VK_RETURN && app.ui.shortcutsOpen()) {
+        if (app.ui.renameIndex>=0) app.ui.finishRename();
+        else if (!app.ui.query.empty()) {
+          for (int i=0;i<(int)app.ui.links.items.size();++i)
+            if (app.ui.links.items[i].matches(app.ui.query)) { app.ui.launchLink(i); break; }
+        }
+        continue;
+      }
       if (msg.wParam == VK_ESCAPE) {
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, msg.lParam);
         continue;

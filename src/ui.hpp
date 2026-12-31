@@ -4,6 +4,7 @@
 #include "js_engine.hpp"
 #include "sys.hpp"
 #include <functional>
+#include "shortcuts.hpp"
 
 namespace sk::ui {
 
@@ -35,18 +36,18 @@ inline std::string formatHotkeyDisplay(const std::string &hk) {
 }
 
 inline std::string buildAiPluginPrompt(const std::string &mode, const std::string &ideaRaw,
-                                       const std::wstring &baseDirW, const std::wstring &toolsDirW,
+                                       const std::wstring &baseDirW, const std::wstring &pluginsDirW,
                                        const std::wstring &cacheDirW,
-                                       const std::vector<Tool> &tools) {
+                                       const std::vector<Plugin> &plugins) {
   std::string idea = trim(ideaRaw);
-  if (idea.empty()) idea = "[在这里描述你想做的小工具功能]";
+  if (idea.empty()) idea = "[在这里描述你想做的插件功能]";
   std::string baseDir = toUtf8(baseDirW);
-  std::string toolsDir = toUtf8(toolsDirW);
+  std::string pluginsDir = toUtf8(pluginsDirW);
   std::string cacheDir = toUtf8(cacheDirW);
   std::string ids;
-  for (size_t i = 0; i < tools.size(); ++i) {
+  for (size_t i = 0; i < plugins.size(); ++i) {
     if (i) ids += ", ";
-    ids += tools[i].manifest.id;
+    ids += plugins[i].manifest.id;
   }
   if (ids.empty()) ids = "无";
 
@@ -55,25 +56,25 @@ inline std::string buildAiPluginPrompt(const std::string &mode, const std::strin
            "【我的需求】\n" + idea + "\n\n"
            "【项目路径与约束】\n"
            "- SnapKit 根目录：" + baseDir + "\n"
-           "- 插件目录：" + toolsDir + "\n"
+           "- 插件目录：" + pluginsDir + "\n"
            "- 插件错误日志：" + cacheDir + "\\plugin-errors.log\n"
            "- 现有插件 ID（请勿重名）：" + ids + "\n\n"
            "【执行步骤】\n"
-           "1. 先完整阅读 " + baseDir + "\\PLUGIN_SPEC.md、" + baseDir +
-           "\\schemas\\tool.schema.json 以及 " + baseDir + "\\_templates\\ 下的模板（若文件存在）。\n"
-           "2. 严格遵守 Host-Owned UI 与单文件铁律：插件只包含 tools/<kebab-case-id>/tool.json 和 main.js；严禁写 HTML/CSS、严禁引入外部 npm 依赖、严禁在 main.js 中相对路径 import 同级文件；运行时为嵌入式 QuickJS-NG（纯 ES2023，无 window/document/fetch 等浏览器 API，网络请求请使用 api.http.fetch）；图标必须命中官方 Fluent 白名单；删除文件必须用 api.trash()。\n"
-           "3. 直接在 " + toolsDir + "\\<plugin-id>\\ 下创建 tool.json 和 main.js（UTF-8 无 BOM），并做语法与 JSON 校验。\n"
+           "1. 若本地有开发资料，请先完整阅读 " + baseDir + "\\PLUGIN_SPEC.md、" + baseDir +
+           "\\schemas\\plugin.schema.json 以及 " + baseDir + "\\_templates\\ 下的模板。若便携版不含这些资料，先参考同目录的现有插件清单与脚本。\n"
+           "2. 严格遵守 Host-Owned UI 与单文件铁律：插件只包含 data/plugins/<kebab-case-id>/plugin.json 和 main.js；严禁写 HTML/CSS、严禁引入外部 npm 依赖、严禁在 main.js 中相对路径 import 同级文件；运行时为嵌入式 QuickJS-NG（纯 ES2023，无 window/document/fetch 等浏览器 API，网络请求请使用 api.http.fetch）；图标必须命中官方 Fluent 白名单；删除文件必须用 api.trash()。\n"
+           "3. 直接在 " + pluginsDir + "\\<plugin-id>\\ 下创建 plugin.json 和 main.js（UTF-8 无 BOM），并做语法与 JSON 校验。\n"
            "4. 完成后告诉我插件名称和用法，我点一下 SnapKit 的刷新按钮即可生效。";
   }
 
   return "请帮我为 Windows 11 快捷工具面板 SnapKit 编写一个新插件。\n\n"
          "【我的需求】\n" + idea + "\n\n"
          "【核心铁律（违反会被宿主拒绝加载）】\n"
-         "1. Host-Owned UI：只包含 tools/<plugin-id>/tool.json 和 main.js 两个文件，严禁写 HTML/CSS 或操作 DOM，严禁外部 npm 依赖。\n"
+         "1. Host-Owned UI：只包含 data/plugins/<plugin-id>/plugin.json 和 main.js 两个文件，严禁写 HTML/CSS 或操作 DOM，严禁外部 npm 依赖。\n"
          "2. 单文件 QuickJS-NG 运行时：纯 ES2023 环境，无 window / document / fetch / Node 内置模块，禁止相对路径 import 同级 .js 文件，所有逻辑写在 main.js 中。\n"
          "3. 安全删除：凡涉及删除用户文件/目录，必须调用 api.trash(path) 移入回收站，严禁永久删除。\n"
          "4. 现有插件 ID（请勿重名）：" + ids + "\n\n"
-         "【tool.json 精确规范】\n"
+         "【plugin.json 精确规范】\n"
          "- 必填字段：id（小写 kebab-case，与文件夹名完全一致）、name（2~6 个汉字）、description（一句话简介，无 Emoji）、icon（仅限以下 70 枚官方 Fluent 图标：apps, flash, sparkle, search, filter, settings, wrench, pin, star, history, clock, calculator, translate, info, checkmark-circle, dismiss-circle, folder, folder-open, folder-add, folder-arrow-up, folder-arrow-right, folder-zip, archive, document, document-text, document-copy, document-search, arrow-export, arrow-import, delete, rename, open, clipboard, clipboard-paste, clipboard-text, copy, cut, text-case-title, text-align-left, text-bullet-list, code-text, braces, number-symbol, broom, color, eyedropper, image, image-edit, screenshot, crop, resize-image, camera, play, speaker, window, window-apps, window-dev-tools, desktop, terminal, code, bug, globe, link, qr-code, lock-closed, key, arrow-sync, power）、mode（action | form | view）、apps（[\"*\"] 全局，或 [\"explorer.exe\"] 等进程名数组）。\n"
          "- 可选字段：category、require（仅限 clipboard | files | folders | explorer_dir；暂不要使用 selection）、permissions（clipboard | fs | trash | reveal | explorer | color | exec | url | keys | http）。\n"
          "- 若 mode 为 form，必填 inputs（1~5 项）：{ key, label, type, placeholder?, default?, required?, options?(select必填: [{ value, label }]), pathKind?(path可选: \"file\"|\"folder\") }；type 仅限 text | textarea | number | select | toggle | path。\n\n"
@@ -93,10 +94,10 @@ inline std::string buildAiPluginPrompt(const std::string &mode, const std::strin
          "  - view_list(title, items:[{title,subtitle?,value?}]) | view_table(title, columns, rows)\n\n"
          "【请按以下格式输出】\n"
          "1. 建议的插件 ID（kebab-case）与简短用法说明\n"
-         "2. 完整的 tool.json 代码\n"
+         "2. 完整的 plugin.json 代码\n"
          "3. 完整的 main.js 代码\n"
          "4. 一段可直接粘贴到 PowerShell 运行的一键落盘脚本：使用单引号 Here-String (@' ... '@) 与 [System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))，在 " +
-         toolsDir + "\\<plugin-id>\\ 下无乱码创建 UTF-8 无 BOM 的 tool.json 和 main.js。";
+         pluginsDir + "\\<plugin-id>\\ 下无乱码创建 UTF-8 无 BOM 的 plugin.json 和 main.js。";
 }
 
 class PanelUI {
@@ -104,15 +105,15 @@ public:
   HWND hwnd = nullptr;
   d2d::Renderer renderer;
   Config *config = nullptr;
-  std::wstring baseDir, toolsDir, configPath, cacheDir;
+  std::wstring baseDir, pluginsDir, configPath, cacheDir;
 
-  std::vector<Tool> tools;
+  std::vector<Plugin> plugins;
   std::vector<std::string> lastLoadErrors;
   SnapContext context;
   HWND prevHwnd = nullptr;
 
   ViewKind view = ViewKind::Home;
-  const Tool *activeFormTool = nullptr;
+  const Plugin *activeFormPlugin = nullptr;
   std::map<std::string, std::string> formStrVals;
   std::map<std::string, bool> formBoolVals;
   SnapOutput activeResult;
@@ -136,7 +137,17 @@ public:
   float contentHeight = 0.f;
   float lastBodyBottom = 294.f;
   std::string hoverId;
-  std::string pressedId;
+  std::string pressedId, rightTarget;
+  POINT pressPoint{};
+  bool linkDragged=false;
+  bool pointerBusy() const { return !pressedId.empty() || !rightTarget.empty(); }
+  void cancelPointer() {
+    pressedId.clear();
+    rightTarget.clear();
+    linkDragged=draggingGroup=false;
+    groupY=-1;
+    if (hwnd && GetCapture()==hwnd) ReleaseCapture();
+  }
   std::string hoverTip;
   D2D1_RECT_F hoverTipRc{};
   bool showHoverTip = false;
@@ -270,6 +281,10 @@ public:
   }
 
   bool goBack() {
+    if (shortcutsOpen() && (renameIndex>=0 || !query.empty())) {
+      switchTab(true);
+      return true;
+    }
     if (view == ViewKind::Result && hasPrevKvResult) {
       activeResult = std::move(prevKvResult);
       hasPrevKvResult = false;
@@ -292,7 +307,13 @@ public:
       recPendingMod.clear();
       if (onHotkeyRecordingChanged) onHotkeyRecordingChanged(false);
     }
+    cancelPointer();
+    titleHits.clear();
     view = v;
+    query.clear();
+    renameIndex = -1;
+    hits.clear();
+    if (hwnd) DragAcceptFiles(hwnd,shortcutsOpen());
     scrollY = 0.f;
     hoverId.clear();
     hoverTip.clear();
@@ -300,18 +321,18 @@ public:
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
   }
 
-  void refreshTools() {
-    std::string prevFormId = activeFormTool ? activeFormTool->manifest.id : "";
-    activeFormTool = nullptr;
-    tools = loadAllTools(toolsDir, cacheDir, &lastLoadErrors);
+  void refreshPlugins() {
+    std::string prevFormId = activeFormPlugin ? activeFormPlugin->manifest.id : "";
+    activeFormPlugin = nullptr;
+    plugins = loadAllPlugins(pluginsDir, cacheDir, &lastLoadErrors);
     if (!prevFormId.empty()) {
-      for (auto &t : tools) {
+      for (auto &t : plugins) {
         if (t.manifest.id == prevFormId) {
-          activeFormTool = &t;
+          activeFormPlugin = &t;
           break;
         }
       }
-      if (!activeFormTool && view == ViewKind::Form) {
+      if (!activeFormPlugin && view == ViewKind::Form) {
         clearEdits();
         view = ViewKind::Home;
         scrollY = 0.f;
@@ -320,8 +341,8 @@ public:
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
   }
 
-  void openFormFor(const Tool &t) {
-    activeFormTool = &t;
+  void openFormFor(const Plugin &t) {
+    activeFormPlugin = &t;
     formStrVals.clear();
     formBoolVals.clear();
     for (auto &f : t.manifest.inputs) {
@@ -336,7 +357,7 @@ public:
     setView(ViewKind::Form);
   }
 
-  void runTool(const Tool &t, const std::map<std::string, Json> &inputs) {
+  void runPlugin(const Plugin &t, const std::map<std::string, Json> &inputs) {
     js::RuntimeHostCallbacks cb;
     cb.prevHwnd = prevHwnd;
     cb.beforePickColor = [&]() {
@@ -389,10 +410,10 @@ public:
   }
 
   void submitActiveForm() {
-    if (!activeFormTool) return;
+    if (!activeFormPlugin) return;
     syncEditsFromControls();
     std::map<std::string, Json> inputs;
-    for (auto &f : activeFormTool->manifest.inputs) {
+    for (auto &f : activeFormPlugin->manifest.inputs) {
       if (f.type == "toggle") {
         inputs[f.key] = Json::makeBool(formBoolVals[f.key]);
       } else if (f.type == "number") {
@@ -422,7 +443,7 @@ public:
         inputs[f.key] = Json::makeStr(v);
       }
     }
-    runTool(*activeFormTool, inputs);
+    runPlugin(*activeFormPlugin, inputs);
   }
 
   void ensureEditControl(const std::string &key, const std::string &initText,
@@ -521,14 +542,14 @@ public:
       lx = 40.f;
     }
 
-    // Header right buttons (5 icon buttons: +, pin, settings, reload, close)
+    // Header right buttons (5 icon buttons: reload, +, pin, settings, close)
     struct HdrBtn { const char *id; const char *icon; const char *tip; bool active; float rot; };
     HdrBtn rbtns[5] = {
-        {"hdr_create", "add", "AI 创建插件", view == ViewKind::CreatePlugin, 0.f},
+        {"hdr_reload", "arrow-sync", shortcutsOpen() ? "刷新快捷方式 · 右键打开目录" : "刷新插件 · 右键打开目录", false, 0.f},
+        {"hdr_create", "add", shortcutsOpen() ? "添加快捷方式" : "AI 创建插件", view == ViewKind::CreatePlugin, 0.f},
         {"hdr_pin", pinned ? "pin-filled" : "pin", pinned ? "取消固定" : "固定面板", pinned,
          pinned ? -45.f : 0.f},
         {"hdr_settings", "settings", "设置", view == ViewKind::Settings, 0.f},
-        {"hdr_reload", "arrow-sync", "重新加载插件", false, 0.f},
         {"hdr_close", "dismiss", "隐藏 (Esc)", false, 0.f},
     };
     float rx = W - 8.f;
@@ -549,11 +570,22 @@ public:
     std::string titleStr = "SnapKit";
     if (view == ViewKind::CreatePlugin) titleStr = "AI 创建插件";
     else if (view == ViewKind::Settings) titleStr = "设置";
-    else if (view == ViewKind::Form && activeFormTool) titleStr = activeFormTool->manifest.name;
+    else if (view == ViewKind::Form && activeFormPlugin) titleStr = activeFormPlugin->manifest.name;
     else if (view == ViewKind::Result && !activeResult.title.empty()) titleStr = activeResult.title;
 
     float titleRight = rx - 6.f;
-    renderer.drawText(toWide(titleStr), D2D1::RectF(lx, 0, titleRight, headerH), th.textPrimary,
+    if (view==ViewKind::Home) {
+      for (int i=0;i<2;++i) {
+        float x=8.f+44.f*i;
+        bool active=quick==(i==1);
+        auto rc=D2D1::RectF(x,6,x+42,32);
+        std::string id=i?"tab_quick":"tab_plugins";
+        hits.push_back({rc,id,"",false,true});
+        if (hoverId==id) renderer.fillRR(rc,5,th.surfaceCardHover);
+        renderer.drawText(i?L"快捷":L"插件",rc,active?th.textPrimary:th.textSecondary,13,active?600:400,1);
+        if (active) renderer.fillRR(D2D1::RectF(x+10,33,x+32,36),1.5f,th.accent);
+      }
+    } else renderer.drawText(toWide(titleStr), D2D1::RectF(lx, 0, titleRight, headerH), th.textPrimary,
                       13.f, 600);
 
     // ---- Body Clip Region (between Header and Fixed Footer) ----
@@ -568,7 +600,8 @@ public:
     float cw = W - pad * 2.f;
 
     if (view == ViewKind::Home) {
-      paintHome(th, pad, y, cw);
+      if (quick) paintLinks(th,pad,y,cw,scale);
+      else paintHome(th, pad, y, cw);
     } else if (view == ViewKind::Form) {
       paintForm(th, pad, y, cw, scale);
     } else if (view == ViewKind::Result) {
@@ -581,7 +614,10 @@ public:
 
     contentHeight = (y + scrollY) - headerH + pad;
     float maxScroll = std::max(0.f, contentHeight - (bodyBottom - headerH));
-    if (scrollY > maxScroll) scrollY = maxScroll;
+    if (scrollY > maxScroll) {
+      scrollY = maxScroll;
+      InvalidateRect(hwnd,nullptr,FALSE);
+    }
     if (scrollY < 0.f) scrollY = 0.f;
 
     renderer.rt->PopAxisAlignedClip();
@@ -591,6 +627,12 @@ public:
     renderer.rt->DrawLine(D2D1::Point2F(0, bodyBottom), D2D1::Point2F(W, bodyBottom),
                           renderer.brush, 1.f);
     float fcy = bodyBottom + footerH * 0.5f;
+    if (shortcutsOpen()) {
+      renderer.drawText(std::to_wstring(links.items.size())+L" 个快捷方式",
+                        D2D1::RectF(12,bodyBottom,W-12,H),th.textSecondary,11,400);
+      renderer.drawText(renameIndex>=0?L"Esc 取消":query.empty()?L"直接输入搜索":L"Esc 清空",
+                        D2D1::RectF(12,bodyBottom,W-12,H),th.textDisabled,11,400,2);
+    } else {
     bool hasApp = !context.appName.empty();
     std::string leftStatus = hasApp ? ("当前进程: " + context.appName) : "当前进程: 全局";
     D2D1_RECT_F procRc = D2D1::RectF(8.f, bodyBottom + 1.f, W - 94.f, H - 1.f);
@@ -612,7 +654,7 @@ public:
                            : context.explorerDir;
       rightStatus = bn;
     } else {
-      rightStatus = std::to_string(tools.size()) + " 个工具";
+      rightStatus = std::to_string(plugins.size()) + " 个插件";
     }
     renderer.drawText(toWide(leftStatus),
                       D2D1::RectF(24.f, bodyBottom, W - 94.f, H),
@@ -621,6 +663,7 @@ public:
     renderer.drawText(toWide(rightStatus),
                       D2D1::RectF(W - 92.f, bodyBottom, W - 12.f, H), th.textDisabled, 11.f, 400, 2);
 
+    }
     // ---- Hover Tooltip Overlay ----
     if (showHoverTip && !hoverTip.empty()) {
       std::wstring tipW = toWide(hoverTip);
@@ -659,7 +702,7 @@ public:
   }
 
   void paintGridSection(const d2d::Theme &th, const std::string &title,
-                        const std::vector<const Tool *> &list, float x, float &y, float cw) {
+                        const std::vector<const Plugin *> &list, float x, float &y, float cw) {
     if (list.empty()) return;
     renderer.drawText(toWide(title), D2D1::RectF(x + 2.f, y, x + cw, y + 16.f), th.textSecondary,
                       11.f, 600);
@@ -671,7 +714,7 @@ public:
     float bh = 68.f;
 
     for (size_t i = 0; i < list.size(); ++i) {
-      const Tool *t = list[i];
+      const Plugin *t = list[i];
       int r = (int)i / cols;
       int c = (int)i % cols;
       float bx = x + c * (bw + gap);
@@ -679,7 +722,7 @@ public:
       D2D1_RECT_F brc = D2D1::RectF(bx, by, bx + bw, by + bh);
 
       auto [ready, reason] = checkRequirements(*t, context);
-      std::string hid = "tool:" + t->manifest.id;
+      std::string hid = "plugin:" + t->manifest.id;
       hits.push_back({brc, hid, ready ? t->manifest.description : reason, !ready, false});
 
       bool hov = ready && (hoverId == hid);
@@ -696,10 +739,12 @@ public:
     y += rows * bh + std::max(0, rows - 1) * gap + 14.f;
   }
 
+#include "shortcut_panel.inc"
+
   void paintHome(const d2d::Theme &th, float x, float &y, float cw) {
-    std::vector<const Tool *> globalList, appList;
-    for (auto &t : tools) {
-      if (isGlobalTool(t)) globalList.push_back(&t);
+    std::vector<const Plugin *> globalList, appList;
+    for (auto &t : plugins) {
+      if (isGlobalPlugin(t)) globalList.push_back(&t);
       if (matchesCurrentApp(t, context.appName)) appList.push_back(&t);
     }
     bool showGlobal = appList.empty() || !config || config->showGlobalWhenContextMatches;
@@ -711,7 +756,7 @@ public:
     paintGridSection(th, appLabel, appList, x, y, cw);
 
     if (globalList.empty() && appList.empty()) {
-      renderer.drawText(L"tools/ 目录下暂无可用插件", D2D1::RectF(x, y + 20.f, x + cw, y + 50.f),
+      renderer.drawText(L"data/plugins/ 目录下暂无可用插件", D2D1::RectF(x, y + 20.f, x + cw, y + 50.f),
                         th.textSecondary, 12.f, 400, 1);
       y += 60.f;
     }
@@ -747,8 +792,8 @@ public:
   }
 
   void paintForm(const d2d::Theme &th, float x, float &y, float cw, float scale) {
-    if (!activeFormTool) return;
-    for (auto &f : activeFormTool->manifest.inputs) {
+    if (!activeFormPlugin) return;
+    for (auto &f : activeFormPlugin->manifest.inputs) {
       if (f.type == "toggle") {
         renderer.drawText(toWide(f.label), D2D1::RectF(x, y, x + cw - 50.f, y + 34.f),
                           th.textSecondary, 12.f, 400);
@@ -1005,19 +1050,20 @@ public:
     // Group 2: 面板与外观
     renderer.drawText(L"面板与外观", D2D1::RectF(x + 2.f, y, x + cw, y + 16.f), th.textSecondary, 11.f, 600);
     y += 22.f;
-    float g2h = 5 * 44.f;
+    float g2h = 6 * 44.f;
     renderer.fillRR(D2D1::RectF(x, y, x + cw, y + g2h), 6.f, th.surfaceCard);
     renderer.drawRR(D2D1::RectF(x, y, x + cw, y + g2h), 6.f, th.strokeSubtle, 1.f);
 
     std::string pTxt = config->popupPosition == "center" ? "屏幕居中"
                        : config->popupPosition == "last" ? "记住上次位置"
                                                          : "跟随鼠标";
-    paintSettingRowSelect(th, x, y, cw, "弹出位置", pTxt, "set_pos", true); y += 44.f;
+    paintSettingRowSelect(th, x, y, cw, "默认面板", config->defaultQuick ? "快捷" : "插件", "set_default", true); y += 44.f;
+    paintSettingRowSelect(th, x, y, cw, "弹出位置", pTxt, "set_pos", false); y += 44.f;
     paintSettingRowSelect(th, x, y, cw, "网格列数", std::to_string(config->columns) + " 列", "set_cols", false); y += 44.f;
     std::string tTxt = config->theme == "light" ? "浅色" : (config->theme == "dark" ? "深色" : "跟随系统");
     paintSettingRowSelect(th, x, y, cw, "外观主题", tTxt, "set_theme", false); y += 44.f;
     paintSettingRowToggle(th, x, y, cw, "失焦自动隐藏", config->hideOnBlur, "set_blur", false); y += 44.f;
-    paintSettingRowToggle(th, x, y, cw, "匹配应用时保留全局工具", config->showGlobalWhenContextMatches, "set_keepglobal", false);
+    paintSettingRowToggle(th, x, y, cw, "匹配应用时保留全局插件", config->showGlobalWhenContextMatches, "set_keepglobal", false);
     y += 58.f;
 
     // Group 3: 系统与便携
@@ -1029,8 +1075,11 @@ public:
     y += 52.f;
 
     float half = (cw - 8.f) * 0.5f;
-    paintButton(th, D2D1::RectF(x, y, x + half, y + 32.f), "set_open_tools", "打开插件目录");
+    paintButton(th, D2D1::RectF(x, y, x + half, y + 32.f), "set_open_plugins", "打开插件目录");
     paintButton(th, D2D1::RectF(x + half + 8.f, y, x + cw, y + 32.f), "set_open_cfg", "打开配置文件");
+    y += 44.f;
+
+    paintButton(th, D2D1::RectF(x, y, x + cw, y + 32.f), "set_data", "打开数据目录");
     y += 44.f;
 
     // About / Developer Card (GestureDuo style: author + WeChat copy + GitHub link)
@@ -1059,7 +1108,7 @@ public:
   }
 
   void paintCreatePlugin(const d2d::Theme &th, float x, float &y, float cw, float scale) {
-    renderer.drawText(L"想要什么工具？（选填）", D2D1::RectF(x, y, x + cw, y + 18.f), th.textPrimary, 12.5f, 600);
+    renderer.drawText(L"想要什么插件？（选填）", D2D1::RectF(x, y, x + cw, y + 18.f), th.textPrimary, 12.5f, 600);
     y += 20.f;
     renderer.drawText(L"例：把选中的 PNG 批量转为 JPG / 格式化剪贴板 JSON",
                       D2D1::RectF(x, y, x + cw, y + 16.f), th.textSecondary, 11.f, 400);
@@ -1106,7 +1155,7 @@ public:
     y += 42.f;
 
     float half = (cw - 8.f) * 0.5f;
-    paintButton(th, D2D1::RectF(x, y, x + half, y + 32.f), "set_open_tools", "打开插件目录");
+    paintButton(th, D2D1::RectF(x, y, x + half, y + 32.f), "set_open_plugins", "打开插件目录");
     paintButton(th, D2D1::RectF(x + half + 8.f, y, x + cw, y + 32.f), "cp_refresh", "刷新插件");
     y += 40.f;
   }
@@ -1141,11 +1190,17 @@ public:
   }
 
   void saveAndNotify(const std::string &toast = "设置已保存") {
-    if (config) config->save(configPath);
+    bool saved=config && config->save(configPath);
     applyDwmTheme();
-    if (onConfigChanged) onConfigChanged();
-    if (!toast.empty()) showToast(toast, false, 1500);
+    if (saved && onConfigChanged) onConfigChanged();
+    if (!saved) showToast("设置未保存，请检查配置文件",true);
+    else if (!toast.empty()) showToast(toast, false, 1500);
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+  }
+
+  void openDirectory(const std::wstring &path) {
+    if ((INT_PTR)ShellExecuteW(hwnd,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+      showToast("无法打开目录",true);
   }
 
   void handleClick(float dipX, float dipY) {
@@ -1153,6 +1208,15 @@ public:
     if (!h || h->disabled) return;
     std::string id = h->id;
 
+    if (id=="tab_plugins" || id=="tab_quick") { switchTab(id=="tab_quick"); return; }
+    if (shortcutsOpen()) {
+      if (id=="link_done") {
+        if (renameIndex>=0) finishRename(); else switchTab(true);
+        return;
+      }
+      if (id=="hdr_create") { pickLink(); return; }
+      if (linkId(id)>=0) { launchLink(linkId(id)); return; }
+    }
     if (id == "hdr_back" || id == "form_back") { goBack(); return; }
     if (id == "hdr_close") { if (onHidePanel) onHidePanel(); return; }
     if (id == "footer_proc" && !context.appName.empty()) {
@@ -1174,8 +1238,16 @@ public:
       setView(view == ViewKind::CreatePlugin ? ViewKind::Home : ViewKind::CreatePlugin);
       return;
     }
+    if (id=="hdr_reload" && shortcutsOpen()) {
+      if (renameIndex>=0) { showToast("请先保存或取消重命名"); return; }
+      icons.clear();
+      bool ok=links.load(baseDir);
+      switchTab(true);
+      showToast(ok ? "快捷方式已刷新" : "无法读取快捷方式目录或 order.json", !ok);
+      return;
+    }
     if (id == "hdr_reload" || id == "cp_refresh") {
-      refreshTools();
+      refreshPlugins();
       if (!lastLoadErrors.empty()) {
         showToast("已刷新，但有 " + std::to_string(lastLoadErrors.size()) +
                       " 个插件加载失败: " + lastLoadErrors[0],
@@ -1186,12 +1258,12 @@ public:
       return;
     }
 
-    if (id.rfind("tool:", 0) == 0) {
-      std::string tid = id.substr(5);
-      for (auto &t : tools) {
+    if (id.rfind("plugin:", 0) == 0) {
+      std::string tid = id.substr(7);
+      for (auto &t : plugins) {
         if (t.manifest.id == tid) {
           if (t.manifest.mode == "form") openFormFor(t);
-          else runTool(t, {});
+          else runPlugin(t, {});
           return;
         }
       }
@@ -1205,9 +1277,9 @@ public:
       InvalidateRect(hwnd, nullptr, FALSE);
       return;
     }
-    if (id.rfind("form_select:", 0) == 0 && activeFormTool) {
+    if (id.rfind("form_select:", 0) == 0 && activeFormPlugin) {
       std::string k = id.substr(12);
-      for (auto &f : activeFormTool->manifest.inputs) {
+      for (auto &f : activeFormPlugin->manifest.inputs) {
         if (f.key == k) {
           std::vector<std::pair<std::string, std::string>> opts;
           for (auto &o : f.options) opts.emplace_back(o.value, o.label);
@@ -1221,10 +1293,10 @@ public:
       }
       return;
     }
-    if (id.rfind("form_pick:", 0) == 0 && activeFormTool) {
+    if (id.rfind("form_pick:", 0) == 0 && activeFormPlugin) {
       std::string k = id.substr(10);
       bool isFolder = false;
-      for (auto &f : activeFormTool->manifest.inputs)
+      for (auto &f : activeFormPlugin->manifest.inputs)
         if (f.key == k) isFolder = (f.pathKind == "folder");
       blurPaused = true;
       std::string picked = sys::pickPathDialog(hwnd, isFolder);
@@ -1280,14 +1352,18 @@ public:
     if (id == "cp_mode_web") { createMode = "web"; InvalidateRect(hwnd, nullptr, FALSE); return; }
     if (id == "cp_copy") {
       syncEditsFromControls();
-      std::string prompt = buildAiPluginPrompt(createMode, createIdea, baseDir, toolsDir, cacheDir, tools);
+      std::string prompt = buildAiPluginPrompt(createMode, createIdea, baseDir, pluginsDir, cacheDir, plugins);
       sys::clipboardWrite(prompt);
       showToast("已复制提示词，直接粘贴给 AI 即可");
       return;
     }
 
-    if (id == "set_open_tools") {
-      ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + toolsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    if (id=="set_data") {
+      openDirectory(baseDir+L"\\data");
+      return;
+    }
+    if (id == "set_open_plugins") {
+      ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + pluginsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
       return;
     }
     if (id == "set_open_cfg") {
@@ -1321,6 +1397,15 @@ public:
     }
     if (id == "set_longpress") { config->mouseLongPress = !config->mouseLongPress; saveAndNotify(); return; }
     if (id == "set_fullscreen") { config->ignoreFullscreen = !config->ignoreFullscreen; saveAndNotify(); return; }
+    if (id == "set_default") {
+      int idx = popupChoice({{"plugins", "插件"}, {"shortcuts", "快捷"}},
+                            config->defaultQuick ? "shortcuts" : "plugins");
+      if (idx >= 0) {
+        config->defaultQuick = idx == 1;
+        saveAndNotify();
+      }
+      return;
+    }
     if (id == "set_pos") {
       std::vector<std::pair<std::string, std::string>> opts = {
           {"cursor", "跟随鼠标"}, {"center", "屏幕居中"}, {"last", "记住上次位置"}};
