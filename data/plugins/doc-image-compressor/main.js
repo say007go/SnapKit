@@ -307,50 +307,53 @@ with zipfile.ZipFile(src_path, "r") as zin:
 
         if ext == ".png":
             real_alpha = has_real_alpha(work)
+            buf_p = io.BytesIO()
+            pimg = work
+            if pimg.mode not in ("RGBA", "RGB", "LA", "L", "P"):
+                pimg = pimg.convert("RGBA" if real_alpha else "RGB")
+            pimg.save(buf_p, format="PNG", optimize=True, compress_level=9)
+            pb = buf_p.getvalue()
+            best_png = pb if len(pb) < len(raw) else raw
+
             if not real_alpha and png_to_jpg and (len(raw) >= 51200 or resized):
-                buf = io.BytesIO()
-                flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
-                jb = buf.getvalue()
-                if resized or len(jb) <= len(raw) * 0.65:
+                buf_j = io.BytesIO()
+                flatten_white(work).save(buf_j, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+                jb = buf_j.getvalue()
+                if len(jb) < len(raw) and len(jb) <= len(best_png) * 0.70:
                     new_bytes = jb
                     new_ext = ".jpg"
                     converted_fake_png = True
-            if new_bytes is None:
-                buf = io.BytesIO()
-                pimg = work
-                if pimg.mode not in ("RGBA", "RGB", "LA", "L", "P"):
-                    pimg = pimg.convert("RGBA" if real_alpha else "RGB")
-                pimg.save(buf, format="PNG", optimize=True, compress_level=9)
-                pb = buf.getvalue()
-                if resized or len(pb) < len(raw):
-                    new_bytes = pb
+            if new_bytes is None and len(pb) < len(raw):
+                new_bytes = pb
         elif ext in (".bmp", ".tif", ".tiff"):
             buf = io.BytesIO()
             flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
-            new_bytes = buf.getvalue()
-            new_ext = ".jpg"
+            jb = buf.getvalue()
+            if len(jb) < len(raw):
+                new_bytes = jb
+                new_ext = ".jpg"
         elif ext == ".webp":
             real_alpha = has_real_alpha(work)
             buf = io.BytesIO()
             if real_alpha:
                 work.save(buf, format="WEBP", quality=jpeg_quality, method=4)
                 wb = buf.getvalue()
-                if resized or len(wb) < len(raw):
+                if len(wb) < len(raw):
                     new_bytes = wb
             else:
                 flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
                 jb = buf.getvalue()
-                if resized or len(jb) < len(raw):
+                if len(jb) < len(raw):
                     new_bytes = jb
                     new_ext = ".jpg"
         else:
             buf = io.BytesIO()
             flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
             jb = buf.getvalue()
-            if resized or len(jb) < len(raw):
+            if len(jb) < len(raw):
                 new_bytes = jb
 
-        if new_bytes is not None and (resized or new_ext != ext or len(new_bytes) < len(raw)):
+        if new_bytes is not None and len(new_bytes) < len(raw):
             target_name = name
             if new_ext != ext:
                 stem = posixpath.splitext(name)[0]
@@ -617,30 +620,36 @@ try {
       $newBytes = $null; $newExt = $ext; $convFake = $false
       if ($ext -eq '.png') {
         $realAlpha = Has-RealAlpha $bmp
+        $bestPngLen = $raw.Length
+        $pb = $null
+        if ($resized) {
+          $workP = Resize-Bitmap $bmp $nw $nh (-not $realAlpha)
+          $msP = New-Object System.IO.MemoryStream
+          try { $workP.Save($msP, [System.Drawing.Imaging.ImageFormat]::Png); $pb = $msP.ToArray() } finally { $msP.Dispose(); $workP.Dispose() }
+          if ($pb.Length -lt $bestPngLen) { $bestPngLen = $pb.Length }
+        }
         if (-not $realAlpha -and $pngToJpg -and ($raw.Length -ge 51200 -or $resized)) {
           $work = Resize-Bitmap $bmp $nw $nh $true
           $msOut = New-Object System.IO.MemoryStream
           try { $work.Save($msOut, $jpegCodec, $encParams); $jb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
-          if ($resized -or $jb.Length -le ($raw.Length * 0.65)) { $newBytes = $jb; $newExt = '.jpg'; $convFake = $true }
+          if ($jb.Length -lt $raw.Length -and $jb.Length -le ($bestPngLen * 0.70)) { $newBytes = $jb; $newExt = '.jpg'; $convFake = $true }
         }
-        if ($null -eq $newBytes -and $resized) {
-          $work = Resize-Bitmap $bmp $nw $nh (-not $realAlpha)
-          $msOut = New-Object System.IO.MemoryStream
-          try { $work.Save($msOut, [System.Drawing.Imaging.ImageFormat]::Png); $pb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
-          if ($resized -or $pb.Length -lt $raw.Length) { $newBytes = $pb }
+        if ($null -eq $newBytes -and $null -ne $pb -and $pb.Length -lt $raw.Length) {
+          $newBytes = $pb
         }
       } elseif ($ext -in @('.bmp', '.tif', '.tiff')) {
         $work = Resize-Bitmap $bmp $nw $nh $true
         $msOut = New-Object System.IO.MemoryStream
-        try { $work.Save($msOut, $jpegCodec, $encParams); $newBytes = $msOut.ToArray(); $newExt = '.jpg' } finally { $msOut.Dispose(); $work.Dispose() }
+        try { $work.Save($msOut, $jpegCodec, $encParams); $jb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
+        if ($jb.Length -lt $raw.Length) { $newBytes = $jb; $newExt = '.jpg' }
       } else {
         $work = Resize-Bitmap $bmp $nw $nh $true
         $msOut = New-Object System.IO.MemoryStream
         try { $work.Save($msOut, $jpegCodec, $encParams); $jb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
-        if ($resized -or $jb.Length -lt $raw.Length) { $newBytes = $jb }
+        if ($jb.Length -lt $raw.Length) { $newBytes = $jb }
       }
 
-      if ($null -ne $newBytes -and ($resized -or $newExt -ne $ext -or $newBytes.Length -lt $raw.Length)) {
+      if ($null -ne $newBytes -and $newBytes.Length -lt $raw.Length) {
         $targetName = $name
         if ($newExt -ne $ext) {
           $stem = $name.Substring(0, $name.Length - $ext.Length)
@@ -936,8 +945,8 @@ export async function run({ context, inputs, api }) {
       if (comp.engine) usedEngine = comp.engine;
 
       const finalNewSize = comp.newSize;
-      // Avoid inflating an unchanged modern doc
-      if (!isLegacy && comp.compressedImgs === 0 && finalNewSize >= origDiskSize) {
+      // Never inflate an already-compact modern doc
+      if (!isLegacy && finalNewSize >= origDiskSize) {
         results.push({
           ok: true,
           skipped: true,
