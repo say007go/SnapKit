@@ -1,0 +1,41 @@
+{
+  "id": "doc-image-compressor",
+  "name": "文档图压缩",
+  "description": "将选中 Word / PPT 内嵌图片高保真压缩至目标 PPI（支持 .docx/.pptx/.doc/.ppt）",
+  "icon": "resize-image",
+  "category": "文件",
+  "apps": ["explorer.exe"],
+  "require": ["files"],
+  "mode": "form",
+  "inputs": [
+    {
+      "key": "ppi",
+      "label": "目标分辨率",
+      "type": "select",
+      "default": "150",
+      "options": [
+        { "value": "150", "label": "150 ppi（推荐 · 清晰均衡）" },
+        { "value": "120", "label": "120 ppi（更小体积）" },
+        { "value": "200", "label": "200 ppi（高清打印）" },
+        { "value": "96", "label": "96 ppi（极限精简）" }
+      ]
+    },
+    {
+      "key": "outputMode",
+      "label": "输出方式",
+      "type": "select",
+      "default": "copy",
+      "options": [
+        { "value": "copy", "label": "另存压缩副本（推荐）" },
+        { "value": "replace", "label": "替换原文件（原稿入回收站）" }
+      ]
+    },
+    {
+      "key": "pngToJpg",
+      "label": "假透明 PNG 垫白底转 JPG",
+      "type": "toggle",
+      "default": true
+    }
+  ],
+  "permissions": ["fs", "trash", "exec"]
+}

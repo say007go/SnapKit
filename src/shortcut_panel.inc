@@ -117,16 +117,21 @@
   }
   static constexpr UINT moveBase=100;
   static constexpr UINT adminCommand=5;
+  static constexpr UINT copyPathCommand=6;
   HMENU makeLinkMenu(const Shortcut &item) const {
     const auto &current=item.group;
     HMENU menu=CreatePopupMenu();
     if (!menu) return nullptr;
-    if (ShortcutStore::LaunchInfo::read(links.disk(item),true).program) {
+    auto info=ShortcutStore::LaunchInfo::read(links.disk(item),true);
+    if (info.program) {
       AppendMenuW(menu,MF_STRING,adminCommand,L"以管理员身份运行");
       AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     }
     AppendMenuW(menu,MF_STRING,1,L"重命名");
     AppendMenuW(menu,MF_STRING,2,L"打开所在位置");
+    if (!info.target.empty()) {
+      AppendMenuW(menu,MF_STRING,copyPathCommand,L"复制绝对路径");
+    }
     if (!links.groups.empty()) {
       HMENU sub=CreatePopupMenu();
       if (sub) {
@@ -171,6 +176,12 @@
       renameIndex=i;
       query=toWide(links.items[i].name);
     } else if (command==2) sys::revealInExplorer(toUtf8(links.resolve(links.items[i])));
+    else if (command==copyPathCommand) {
+      auto target=ShortcutStore::LaunchInfo::read(links.disk(links.items[i]),true).target;
+      if (target.empty()) showToast("该快捷方式没有对应的文件路径",true);
+      else if (sys::clipboardWrite(toUtf8(target))) showToast("已复制绝对路径");
+      else showToast("写入剪贴板失败",true);
+    }
     else if (command==4) removeLink(i);
   }
   void finishRename() {
@@ -282,7 +293,7 @@
       return;
     }
     if (bar) { y+=40; top+=40; }
-    int cols=config && config->columns==4 ? 4 : 3;
+    int cols=effectiveColumns(cw);
     float bw=(cw-6*(cols-1))/cols;
     // Compute the filtered extent before painting, including after a resize.
     std::vector<int> visible;

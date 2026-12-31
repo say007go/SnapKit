@@ -371,7 +371,7 @@ struct Config {
   bool ignoreFullscreen = true;
   std::string popupPosition = "cursor"; // cursor | center | last
   std::string theme = "system";         // system | light | dark
-  int columns = 3;                      // 3 | 4
+  int columns = 3;                      // 0(auto) | 3 | 4 | 5 | 6
   bool hideOnBlur = true;
   bool launchAtStartup = false;
   bool defaultQuick = false;
@@ -381,6 +381,7 @@ struct Config {
   bool hasPos = false;
   int panelX = 0;
   int panelY = 0;
+  std::vector<std::string> pluginOrder;
 
   bool unreadable=false;
   static Config load(const std::wstring &path) {
@@ -399,8 +400,14 @@ struct Config {
     c.defaultQuick = j.getStr("defaultPanel", "plugins") == "shortcuts";
     c.popupPosition = j.getStr("popupPosition", "cursor");
     c.theme = j.getStr("theme", "system");
-    c.columns = (int)j.getNum("columns", 3);
-    if (c.columns != 4) c.columns = 3;
+    if (auto *col = j.find("columns")) {
+      if (col->type == Json::String && toLower(col->str) == "auto") {
+        c.columns = 0;
+      } else if (col->type == Json::Number) {
+        int v = (int)col->num;
+        c.columns = (v == 0) ? 0 : std::clamp(v, 3, 6);
+      }
+    }
     c.hideOnBlur = j.getBool("hideOnBlur", true);
     c.launchAtStartup = j.getBool("launchAtStartup", false);
     c.showGlobalWhenContextMatches = j.getBool("showGlobalWhenContextMatches", true);
@@ -410,6 +417,14 @@ struct Config {
       c.hasPos = true;
       c.panelX = (int)j.getNum("panelX", 0);
       c.panelY = (int)j.getNum("panelY", 0);
+    }
+    if (auto *po = j.find("pluginOrder"); po && po->type == Json::Array) {
+      std::set<std::string> seen;
+      for (auto &it : po->arr) {
+        if (it.type == Json::String && !it.str.empty() && seen.insert(it.str).second) {
+          c.pluginOrder.push_back(it.str);
+        }
+      }
     }
     return c;
   }
@@ -432,6 +447,11 @@ struct Config {
     if (hasPos) {
       j.set("panelX", Json::makeNum(panelX));
       j.set("panelY", Json::makeNum(panelY));
+    }
+    if (!pluginOrder.empty()) {
+      Json arr = Json::makeArr();
+      for (const auto &id : pluginOrder) arr.arr.push_back(Json::makeStr(id));
+      j.set("pluginOrder", std::move(arr));
     }
     if (unreadable) return false;
     auto tmp=path+L".tmp";

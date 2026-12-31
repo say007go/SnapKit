@@ -109,7 +109,7 @@ export async function run({ context, inputs, api }) {
 * `api.reveal(path)` -> 打开资源管理器并高亮定位目标文件（权限：`reveal`）
 * `api.explorer.select(fileNames)` -> 在当前活动资源管理器标签页中批量选中指定文件名（权限：`explorer`）
 * `api.pickColor()` -> 启动屏幕吸管取色，返回 `{ hex, rgb, hsl } | null`（权限：`color`）
-* `api.exec(command, args, options?)` -> 静默无黑框执行外部命令，返回 `{ code, stdout, stderr }`（权限：`exec`）
+* `api.exec(command, args, options?)` -> 静默无黑框执行外部命令，返回 `{ code, stdout, stderr }`；`options` 支持 `{ cwd?, timeoutMs? }`（默认 60000ms，上限 300000ms）（权限：`exec`）
 * `api.openUrl(url)` -> 使用系统默认浏览器打开 `http://` 或 `https://` 链接（权限：`url`）
 * `api.sendKeys(shortcut)` / `api.pasteText(text)` -> 向原窗口发送快捷键或粘贴文本（权限：`keys`）
 * `api.http.fetch(url, options?)` -> 发起网络请求，返回 `Promise<{ ok, status, text(), json() }>`（权限：`http`）

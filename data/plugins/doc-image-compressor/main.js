@@ -1,0 +1,1053 @@
+const MODERN_EXTS = [".docx", ".pptx"];
+const LEGACY_EXTS = [".doc", ".ppt"];
+
+function splitPath(p) {
+  const norm = p.replace(/[\\/]+$/, "");
+  const sep = Math.max(norm.lastIndexOf("\\"), norm.lastIndexOf("/"));
+  const dir = sep > 0 ? (sep === 2 && norm[1] === ":" ? norm.slice(0, 3) : norm.slice(0, sep)) : "";
+  const name = sep >= 0 ? norm.slice(sep + 1) : norm;
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : "";
+  return { dir, name, stem, ext };
+}
+
+function joinPath(dir, name) {
+  if (!dir) return name;
+  if (dir.endsWith("\\") || dir.endsWith("/")) return dir + name;
+  return `${dir}\\${name}`;
+}
+
+function formatBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function utf8ToBase64(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i += 1) {
+    let cp = str.codePointAt(i);
+    if (cp > 0xffff) i += 1;
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      bytes.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f)
+      );
+    }
+  }
+  const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += table[a >> 2];
+    out += table[((a & 3) << 4) | (b >> 4)];
+    out += i + 1 < bytes.length ? table[((b & 15) << 2) | (c >> 6)] : "=";
+    out += i + 2 < bytes.length ? table[c & 63] : "=";
+  }
+  return out;
+}
+
+function extractMarkerJson(stdout) {
+  const lines = String(stdout || "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const idx = lines[i].indexOf("SNAPKIT_JSON:");
+    if (idx >= 0) {
+      try {
+        return JSON.parse(lines[i].slice(idx + 13));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+async function resolveUniqueTarget(dir, stem, ext, api) {
+  let candidate = joinPath(dir, `${stem}${ext}`);
+  if (!(await api.fs.exists(candidate))) return candidate;
+  for (let i = 2; i < 9999; i += 1) {
+    candidate = joinPath(dir, `${stem} (${i})${ext}`);
+    if (!(await api.fs.exists(candidate))) return candidate;
+  }
+  throw new Error(`无法为 ${stem}${ext} 生成唯一输出文件名`);
+}
+
+async function detectPythonPillow(api) {
+  const candidates = [
+    { cmd: "C:\\Program Files\\Python313\\python.exe", prefix: [], checkExists: true },
+    { cmd: "C:\\Program Files\\Python312\\python.exe", prefix: [], checkExists: true },
+    { cmd: "C:\\Program Files\\Python311\\python.exe", prefix: [], checkExists: true },
+    { cmd: "python", prefix: [], checkExists: false },
+    { cmd: "py", prefix: ["-3"], checkExists: false }
+  ];
+  for (const item of candidates) {
+    if (item.checkExists && !(await api.fs.exists(item.cmd))) continue;
+    const res = await api.exec(item.cmd, [...item.prefix, "-c", "import PIL; print('PIL_OK')"], {
+      timeoutMs: 10000
+    });
+    if (res.code === 0 && res.stdout.includes("PIL_OK")) {
+      return { cmd: item.cmd, prefix: item.prefix };
+    }
+  }
+  return null;
+}
+
+async function detectLibreOffice(api) {
+  const fixed = [
+    "C:\\Program Files\\LibreOffice\\program\\soffice.com",
+    "C:\\Program Files (x86)\\LibreOffice\\program\\soffice.com"
+  ];
+  for (const p of fixed) {
+    if (await api.fs.exists(p)) return p;
+  }
+  const probe = await api.exec("soffice", ["--version"], { timeoutMs: 8000 });
+  if (probe.code === 0) return "soffice";
+  return null;
+}
+
+const PY_COMPRESS_SCRIPT = `
+import io, json, os, posixpath, re, sys, zipfile
+import xml.etree.ElementTree as ET
+from PIL import Image, ImageOps
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+src_path, dst_path, ppi_str, png2jpg_str = sys.argv[1:5]
+target_ppi = max(72, min(300, int(ppi_str)))
+png_to_jpg = (png2jpg_str == "1")
+fallback_max_px = max(800, int(round(1240 * target_ppi / 150.0)))
+jpeg_quality = 82
+
+def norm_zip_path(base_part, rel_target):
+    if not rel_target or "://" in rel_target or rel_target.startswith("#"):
+        return None
+    if rel_target.startswith("/"):
+        return rel_target.lstrip("/")
+    d = posixpath.dirname(base_part)
+    return posixpath.normpath(posixpath.join(d, rel_target)).lstrip("/")
+
+def collect_media_emu(zf):
+    is_ppt = any(n.startswith("ppt/") for n in zf.namelist())
+    prefix = "ppt/" if is_ppt else "word/"
+    rel_maps = {}
+    for name in zf.namelist():
+        if name.startswith(prefix) and name.endswith(".rels") and "/_rels/" in name:
+            part_dir = name.split("/_rels/")[0]
+            part_file = name.split("/_rels/")[1][:-5]
+            owner = f"{part_dir}/{part_file}" if part_dir else part_file
+            try:
+                root = ET.fromstring(zf.read(name))
+            except Exception:
+                continue
+            rmap = {}
+            for rel in root:
+                rid = rel.attrib.get("Id")
+                tgt = rel.attrib.get("Target", "")
+                mode = rel.attrib.get("TargetMode", "")
+                if rid and mode != "External":
+                    np = norm_zip_path(owner, tgt)
+                    if np and "/media/" in np:
+                        rmap[rid] = np
+            rel_maps[owner] = rmap
+
+    media_emu = {}
+    def record(mp, cx, cy):
+        if not mp or cx <= 0 or cy <= 0:
+            return
+        key = mp.lower()
+        old = media_emu.get(key)
+        if not old:
+            media_emu[key] = [cx, cy]
+        else:
+            if cx > old[0]: old[0] = cx
+            if cy > old[1]: old[1] = cy
+
+    for owner, rmap in rel_maps.items():
+        if not rmap or owner not in zf.namelist():
+            continue
+        try:
+            root = ET.fromstring(zf.read(owner))
+        except Exception:
+            continue
+        # Walk drawing / pic subtrees
+        for elem in root.iter():
+            tag = elem.tag.split("}")[-1]
+            if tag in ("inline", "anchor", "pic"):
+                cx = cy = 0
+                crop_l = crop_r = crop_t = crop_b = 0
+                rids = []
+                for sub in elem.iter():
+                    st = sub.tag.split("}")[-1]
+                    if st in ("extent", "ext") and "cx" in sub.attrib and "cy" in sub.attrib:
+                        try:
+                            scx = int(sub.attrib["cx"])
+                            scy = int(sub.attrib["cy"])
+                            if scx > cx: cx = scx
+                            if scy > cy: cy = scy
+                        except Exception:
+                            pass
+                    elif st == "srcRect":
+                        try:
+                            crop_l = max(0, int(sub.attrib.get("l", 0)))
+                            crop_r = max(0, int(sub.attrib.get("r", 0)))
+                            crop_t = max(0, int(sub.attrib.get("t", 0)))
+                            crop_b = max(0, int(sub.attrib.get("b", 0)))
+                        except Exception:
+                            pass
+                    elif st == "blip":
+                        for k, v in sub.attrib.items():
+                            if k.endswith("}embed") or k == "embed":
+                                rids.append(v)
+                vis_x = max(0.05, min(1.0, (100000 - crop_l - crop_r) / 100000.0))
+                vis_y = max(0.05, min(1.0, (100000 - crop_t - crop_b) / 100000.0))
+                eff_cx = int(round(cx / vis_x)) if cx > 0 else 0
+                eff_cy = int(round(cy / vis_y)) if cy > 0 else 0
+                for rid in rids:
+                    mp = rmap.get(rid)
+                    if mp:
+                        record(mp, eff_cx, eff_cy)
+    return media_emu, is_ppt
+
+def has_real_alpha(img):
+    if img.mode == "P" and "transparency" in img.info:
+        img = img.convert("RGBA")
+    if img.mode in ("RGBA", "LA"):
+        alpha = img.getchannel("A")
+        mn, _ = alpha.getextrema()
+        return mn < 250
+    return False
+
+def flatten_white(img):
+    if img.mode == "P" and "transparency" in img.info:
+        img = img.convert("RGBA")
+    if img.mode in ("RGBA", "LA"):
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        rgba = img.convert("RGBA")
+        bg.paste(rgba, mask=rgba.getchannel("A"))
+        return bg
+    if img.mode != "RGB":
+        return img.convert("RGB")
+    return img
+
+def calc_target_size(orig_w, orig_h, emu):
+    if emu and emu[0] > 0 and emu[1] > 0:
+        req_w = max(32, int(round(emu[0] / 914400.0 * target_ppi)))
+        req_h = max(32, int(round(emu[1] / 914400.0 * target_ppi)))
+        if orig_w <= req_w * 1.05 and orig_h <= req_h * 1.05:
+            return orig_w, orig_h, False
+        ratio = min(req_w / float(orig_w), req_h / float(orig_h), 1.0)
+        nw = max(1, int(round(orig_w * ratio)))
+        nh = max(1, int(round(orig_h * ratio)))
+        return nw, nh, (nw < orig_w or nh < orig_h)
+    longest = max(orig_w, orig_h)
+    if longest <= fallback_max_px * 1.05:
+        return orig_w, orig_h, False
+    ratio = fallback_max_px / float(longest)
+    nw = max(1, int(round(orig_w * ratio)))
+    nh = max(1, int(round(orig_h * ratio)))
+    return nw, nh, (nw < orig_w or nh < orig_h)
+
+orig_size = os.path.getsize(src_path)
+compressed_imgs = 0
+png_converted = 0
+total_imgs = 0
+renames = {}
+
+with zipfile.ZipFile(src_path, "r") as zin:
+    names = zin.namelist()
+    if any(n.lower().startswith("_xmlsignatures/") for n in names):
+        print("SNAPKIT_JSON:" + json.dumps({"ok": False, "message": "文档包含数字签名，已跳过以免破坏签名"}, ensure_ascii=False))
+        sys.exit(0)
+    existing_set = set(names)
+    media_emu, is_ppt = collect_media_emu(zin)
+    media_prefix = "ppt/media/" if is_ppt else "word/media/"
+    out_blobs = {}
+
+    for name in names:
+        raw = zin.read(name)
+        if not name.startswith(media_prefix) or name.endswith("/"):
+            out_blobs[name] = raw
+            continue
+        ext = posixpath.splitext(name)[1].lower()
+        if ext in (".emf", ".wmf", ".svg", ".gif", ".wdp"):
+            out_blobs[name] = raw
+            continue
+        if ext not in (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"):
+            out_blobs[name] = raw
+            continue
+
+        total_imgs += 1
+        try:
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+            if ext in (".jpg", ".jpeg"):
+                img = ImageOps.exif_transpose(img)
+        except Exception:
+            out_blobs[name] = raw
+            continue
+
+        ow, oh = img.size
+        nw, nh, resized = calc_target_size(ow, oh, media_emu.get(name.lower()))
+        work = img.resize((nw, nh), Image.Resampling.LANCZOS) if resized else img
+
+        new_bytes = None
+        new_ext = ext
+        converted_fake_png = False
+
+        if ext == ".png":
+            real_alpha = has_real_alpha(work)
+            if not real_alpha and png_to_jpg and (len(raw) >= 51200 or resized):
+                buf = io.BytesIO()
+                flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+                jb = buf.getvalue()
+                if resized or len(jb) <= len(raw) * 0.65:
+                    new_bytes = jb
+                    new_ext = ".jpg"
+                    converted_fake_png = True
+            if new_bytes is None:
+                buf = io.BytesIO()
+                pimg = work
+                if pimg.mode not in ("RGBA", "RGB", "LA", "L", "P"):
+                    pimg = pimg.convert("RGBA" if real_alpha else "RGB")
+                pimg.save(buf, format="PNG", optimize=True, compress_level=9)
+                pb = buf.getvalue()
+                if resized or len(pb) < len(raw):
+                    new_bytes = pb
+        elif ext in (".bmp", ".tif", ".tiff"):
+            buf = io.BytesIO()
+            flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+            new_bytes = buf.getvalue()
+            new_ext = ".jpg"
+        elif ext == ".webp":
+            real_alpha = has_real_alpha(work)
+            buf = io.BytesIO()
+            if real_alpha:
+                work.save(buf, format="WEBP", quality=jpeg_quality, method=4)
+                wb = buf.getvalue()
+                if resized or len(wb) < len(raw):
+                    new_bytes = wb
+            else:
+                flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+                jb = buf.getvalue()
+                if resized or len(jb) < len(raw):
+                    new_bytes = jb
+                    new_ext = ".jpg"
+        else:
+            buf = io.BytesIO()
+            flatten_white(work).save(buf, format="JPEG", quality=jpeg_quality, optimize=True, progressive=True)
+            jb = buf.getvalue()
+            if resized or len(jb) < len(raw):
+                new_bytes = jb
+
+        if new_bytes is not None and (resized or new_ext != ext or len(new_bytes) < len(raw)):
+            target_name = name
+            if new_ext != ext:
+                stem = posixpath.splitext(name)[0]
+                cand = stem + new_ext
+                idx = 1
+                while cand in existing_set or cand in out_blobs:
+                    cand = f"{stem}_c{idx}{new_ext}"
+                    idx += 1
+                target_name = cand
+                renames[posixpath.basename(name)] = posixpath.basename(target_name)
+                existing_set.add(target_name)
+            out_blobs[target_name] = new_bytes
+            compressed_imgs += 1
+            if converted_fake_png:
+                png_converted += 1
+        else:
+            out_blobs[name] = raw
+
+    if renames:
+        for k in list(out_blobs.keys()):
+            if k.endswith(".rels"):
+                try:
+                    txt = out_blobs[k].decode("utf-8")
+                    changed = False
+                    for old_bn, new_bn in renames.items():
+                        new_txt = re.sub(
+                            r'(Target="(?:[^"]*/)?)' + re.escape(old_bn) + r'"',
+                            lambda m: m.group(1) + new_bn + '"',
+                            txt,
+                            flags=re.I
+                        )
+                        if new_txt != txt:
+                            txt = new_txt
+                            changed = True
+                    if changed:
+                        out_blobs[k] = txt.encode("utf-8")
+                except Exception:
+                    pass
+        if "[Content_Types].xml" in out_blobs:
+            ct = out_blobs["[Content_Types].xml"].decode("utf-8")
+            for old_bn in renames.keys():
+                ct = re.sub(
+                    r'<Override\b[^>]*PartName=["\'][^"\']*/' + re.escape(old_bn) + r'["\'][^>]*/>',
+                    "",
+                    ct,
+                    flags=re.I
+                )
+            if not re.search(r'Extension=["\']jpg["\']', ct, re.I):
+                ct = ct.replace("</Types>", '<Default Extension="jpg" ContentType="image/jpeg"/></Types>')
+            out_blobs["[Content_Types].xml"] = ct.encode("utf-8")
+
+    with zipfile.ZipFile(dst_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
+        for k, data in out_blobs.items():
+            ext_k = posixpath.splitext(k)[1].lower()
+            comp = zipfile.ZIP_STORED if ext_k in (".jpg", ".jpeg", ".png", ".webp") else zipfile.ZIP_DEFLATED
+            zout.writestr(k, data, compress_type=comp)
+
+# Integrity check
+with zipfile.ZipFile(dst_path, "r") as zchk:
+    if zchk.testzip() is not None:
+        raise RuntimeError("压缩后文档 ZIP 校验失败")
+    ET.fromstring(zchk.read("[Content_Types].xml"))
+    main_xml = "ppt/presentation.xml" if is_ppt else "word/document.xml"
+    if main_xml in zchk.namelist():
+        ET.fromstring(zchk.read(main_xml))
+
+new_size = os.path.getsize(dst_path)
+print("SNAPKIT_JSON:" + json.dumps({
+    "ok": True,
+    "engine": "Python + Pillow",
+    "origSize": orig_size,
+    "newSize": new_size,
+    "totalImgs": total_imgs,
+    "compressedImgs": compressed_imgs,
+    "pngConverted": png_converted
+}, ensure_ascii=False))
+`;
+
+function buildPsCompressScript(cfgObj) {
+  const cfgB64 = utf8ToBase64(JSON.stringify(cfgObj));
+  return `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.Drawing
+
+$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cfgB64}')) | ConvertFrom-Json
+$srcPath = $cfg.srcPath
+$dstPath = $cfg.dstPath
+$targetPpi = [Math]::Max(72, [Math]::Min(300, [int]$cfg.ppi))
+$pngToJpg = [bool]$cfg.pngToJpg
+$fallbackMaxPx = [Math]::Max(800, [int][Math]::Round(1240.0 * $targetPpi / 150.0))
+
+$jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
+$encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
+$encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]82)
+
+function Norm-ZipPath([string]$owner, [string]$target) {
+  if ([string]::IsNullOrEmpty($target) -or $target.Contains('://') -or $target.StartsWith('#')) { return $null }
+  if ($target.StartsWith('/')) { return $target.TrimStart('/') }
+  $dir = ''
+  $idx = $owner.LastIndexOf('/')
+  if ($idx -gt 0) { $dir = $owner.Substring(0, $idx) }
+  $parts = New-Object System.Collections.Generic.List[string]
+  foreach ($seg in (($dir + '/' + $target) -split '/')) {
+    if ($seg -eq '' -or $seg -eq '.') { continue }
+    if ($seg -eq '..') { if ($parts.Count -gt 0) { $parts.RemoveAt($parts.Count - 1) } }
+    else { $parts.Add($seg) }
+  }
+  return ($parts -join '/')
+}
+
+function Has-RealAlpha([System.Drawing.Bitmap]$bmp) {
+  if (-not [System.Drawing.Image]::IsAlphaPixelFormat($bmp.PixelFormat)) { return $false }
+  $rect = New-Object System.Drawing.Rectangle(0, 0, $bmp.Width, $bmp.Height)
+  $tmp = New-Object System.Drawing.Bitmap($bmp.Width, $bmp.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  try {
+    $g = [System.Drawing.Graphics]::FromImage($tmp)
+    try { $g.DrawImage($bmp, $rect) } finally { $g.Dispose() }
+    $bd = $tmp.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    try {
+      $len = [Math]::Abs($bd.Stride) * $tmp.Height
+      $bytes = New-Object byte[] $len
+      [System.Runtime.InteropServices.Marshal]::Copy($bd.Scan0, $bytes, 0, $len)
+      for ($i = 3; $i -lt $len; $i += 4) {
+        if ($bytes[$i] -lt 250) { return $true }
+      }
+      return $false
+    } finally { $tmp.UnlockBits($bd) }
+  } finally { $tmp.Dispose() }
+}
+
+function Resize-Bitmap([System.Drawing.Bitmap]$bmp, [int]$nw, [int]$nh, [bool]$whiteBg) {
+  $pf = if ($whiteBg) { [System.Drawing.Imaging.PixelFormat]::Format24bppRgb } else { [System.Drawing.Imaging.PixelFormat]::Format32bppArgb }
+  $dst = New-Object System.Drawing.Bitmap($nw, $nh, $pf)
+  $g = [System.Drawing.Graphics]::FromImage($dst)
+  try {
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+    $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+    if ($whiteBg) { $g.Clear([System.Drawing.Color]::White) }
+    $g.DrawImage($bmp, 0, 0, $nw, $nh)
+  } finally { $g.Dispose() }
+  return $dst
+}
+
+$origSize = (Get-Item -LiteralPath $srcPath).Length
+$zin = [System.IO.Compression.ZipFile]::OpenRead($srcPath)
+$outBlobs = [ordered]@{}
+$existingSet = New-Object 'System.Collections.Generic.HashSet[string]'
+$renames = @{}
+$totalImgs = 0
+$compressedImgs = 0
+$pngConverted = 0
+$isPpt = $false
+
+try {
+  foreach ($e in $zin.Entries) {
+    if ($e.FullName.ToLowerInvariant().StartsWith('_xmlsignatures/')) {
+      Write-Output ('SNAPKIT_JSON:' + (@{ ok = $false; message = 'signed_doc' } | ConvertTo-Json -Compress))
+      exit 0
+    }
+    [void]$existingSet.Add($e.FullName)
+    if ($e.FullName.StartsWith('ppt/')) { $isPpt = $true }
+  }
+  $prefix = if ($isPpt) { 'ppt/' } else { 'word/' }
+  $mediaPrefix = if ($isPpt) { 'ppt/media/' } else { 'word/media/' }
+
+  # Parse EMU display boxes
+  $mediaEmu = @{}
+  foreach ($e in $zin.Entries) {
+    if ($e.FullName.StartsWith($prefix) -and $e.FullName.EndsWith('.rels') -and $e.FullName.Contains('/_rels/')) {
+      $sp = $e.FullName -split '/_rels/', 2
+      $owner = if ($sp[0]) { $sp[0] + '/' + $sp[1].Substring(0, $sp[1].Length - 5) } else { $sp[1].Substring(0, $sp[1].Length - 5) }
+      $ownerEntry = $zin.GetEntry($owner)
+      if (-not $ownerEntry) { continue }
+      try {
+        $rs = $e.Open(); $sr = New-Object System.IO.StreamReader($rs); $rxml = [xml]$sr.ReadToEnd(); $sr.Dispose(); $rs.Dispose()
+        $rmap = @{}
+        foreach ($rel in $rxml.Relationships.Relationship) {
+          if ($rel.Id -and $rel.TargetMode -ne 'External') {
+            $np = Norm-ZipPath $owner $rel.Target
+            if ($np -and $np.Contains('/media/')) { $rmap[$rel.Id] = $np }
+          }
+        }
+        if ($rmap.Count -eq 0) { continue }
+        $os = $ownerEntry.Open(); $osr = New-Object System.IO.StreamReader($os); $oxml = [xml]$osr.ReadToEnd(); $osr.Dispose(); $os.Dispose()
+        $nodes = $oxml.SelectNodes("//*[local-name()='inline' or local-name()='anchor' or local-name()='pic']")
+        foreach ($nd in $nodes) {
+          $cx = [long]0; $cy = [long]0
+          $cl = 0; $cr = 0; $ct = 0; $cb = 0
+          foreach ($ex in $nd.SelectNodes(".//*[local-name()='extent' or local-name()='ext']")) {
+            if ($ex.Attributes['cx'] -and $ex.Attributes['cy']) {
+              $scx = [long]$ex.Attributes['cx'].Value; $scy = [long]$ex.Attributes['cy'].Value
+              if ($scx -gt $cx) { $cx = $scx }
+              if ($scy -gt $cy) { $cy = $scy }
+            }
+          }
+          foreach ($srNode in $nd.SelectNodes(".//*[local-name()='srcRect']")) {
+            if ($srNode.Attributes['l']) { $cl = [Math]::Max(0, [int]$srNode.Attributes['l'].Value) }
+            if ($srNode.Attributes['r']) { $cr = [Math]::Max(0, [int]$srNode.Attributes['r'].Value) }
+            if ($srNode.Attributes['t']) { $ct = [Math]::Max(0, [int]$srNode.Attributes['t'].Value) }
+            if ($srNode.Attributes['b']) { $cb = [Math]::Max(0, [int]$srNode.Attributes['b'].Value) }
+          }
+          if ($cx -le 0 -or $cy -le 0) { continue }
+          $visX = [Math]::Max(0.05, [Math]::Min(1.0, (100000 - $cl - $cr) / 100000.0))
+          $visY = [Math]::Max(0.05, [Math]::Min(1.0, (100000 - $ct - $cb) / 100000.0))
+          $effCx = [long][Math]::Round($cx / $visX)
+          $effCy = [long][Math]::Round($cy / $visY)
+          foreach ($bl in $nd.SelectNodes(".//*[local-name()='blip']")) {
+            foreach ($at in $bl.Attributes) {
+              if ($at.LocalName -eq 'embed' -and $rmap.ContainsKey($at.Value)) {
+                $mp = $rmap[$at.Value].ToLowerInvariant()
+                if (-not $mediaEmu.ContainsKey($mp)) { $mediaEmu[$mp] = @($effCx, $effCy) }
+                else {
+                  if ($effCx -gt $mediaEmu[$mp][0]) { $mediaEmu[$mp][0] = $effCx }
+                  if ($effCy -gt $mediaEmu[$mp][1]) { $mediaEmu[$mp][1] = $effCy }
+                }
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+  }
+
+  foreach ($e in $zin.Entries) {
+    $msRaw = New-Object System.IO.MemoryStream
+    $es = $e.Open(); $es.CopyTo($msRaw); $es.Dispose()
+    $raw = $msRaw.ToArray(); $msRaw.Dispose()
+    $name = $e.FullName
+    if (-not $name.StartsWith($mediaPrefix) -or $name.EndsWith('/')) { $outBlobs[$name] = $raw; continue }
+    $ext = [System.IO.Path]::GetExtension($name).ToLowerInvariant()
+    if ($ext -notin @('.jpg', '.jpeg', '.png', '.bmp', '.tif', '.tiff')) { $outBlobs[$name] = $raw; continue }
+    $totalImgs += 1
+    try {
+      $msIn = New-Object System.IO.MemoryStream(,$raw)
+      $bmp = New-Object System.Drawing.Bitmap($msIn)
+    } catch { $outBlobs[$name] = $raw; continue }
+
+    try {
+      $ow = $bmp.Width; $oh = $bmp.Height
+      $nw = $ow; $nh = $oh; $resized = $false
+      $nameKey = $name.ToLowerInvariant()
+      if ($mediaEmu.ContainsKey($nameKey)) {
+        $reqW = [Math]::Max(32, [int][Math]::Round($mediaEmu[$nameKey][0] / 914400.0 * $targetPpi))
+        $reqH = [Math]::Max(32, [int][Math]::Round($mediaEmu[$nameKey][1] / 914400.0 * $targetPpi))
+        if ($ow -gt ($reqW * 1.05) -or $oh -gt ($reqH * 1.05)) {
+          $ratio = [Math]::Min($reqW / [double]$ow, [Math]::Min($reqH / [double]$oh, 1.0))
+          $nw = [Math]::Max(1, [int][Math]::Round($ow * $ratio))
+          $nh = [Math]::Max(1, [int][Math]::Round($oh * $ratio))
+          $resized = ($nw -lt $ow -or $nh -lt $oh)
+        }
+      } else {
+        $longest = [Math]::Max($ow, $oh)
+        if ($longest -gt ($fallbackMaxPx * 1.05)) {
+          $ratio = $fallbackMaxPx / [double]$longest
+          $nw = [Math]::Max(1, [int][Math]::Round($ow * $ratio))
+          $nh = [Math]::Max(1, [int][Math]::Round($oh * $ratio))
+          $resized = ($nw -lt $ow -or $nh -lt $oh)
+        }
+      }
+
+      $newBytes = $null; $newExt = $ext; $convFake = $false
+      if ($ext -eq '.png') {
+        $realAlpha = Has-RealAlpha $bmp
+        if (-not $realAlpha -and $pngToJpg -and ($raw.Length -ge 51200 -or $resized)) {
+          $work = Resize-Bitmap $bmp $nw $nh $true
+          $msOut = New-Object System.IO.MemoryStream
+          try { $work.Save($msOut, $jpegCodec, $encParams); $jb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
+          if ($resized -or $jb.Length -le ($raw.Length * 0.65)) { $newBytes = $jb; $newExt = '.jpg'; $convFake = $true }
+        }
+        if ($null -eq $newBytes -and $resized) {
+          $work = Resize-Bitmap $bmp $nw $nh (-not $realAlpha)
+          $msOut = New-Object System.IO.MemoryStream
+          try { $work.Save($msOut, [System.Drawing.Imaging.ImageFormat]::Png); $pb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
+          if ($resized -or $pb.Length -lt $raw.Length) { $newBytes = $pb }
+        }
+      } elseif ($ext -in @('.bmp', '.tif', '.tiff')) {
+        $work = Resize-Bitmap $bmp $nw $nh $true
+        $msOut = New-Object System.IO.MemoryStream
+        try { $work.Save($msOut, $jpegCodec, $encParams); $newBytes = $msOut.ToArray(); $newExt = '.jpg' } finally { $msOut.Dispose(); $work.Dispose() }
+      } else {
+        $work = Resize-Bitmap $bmp $nw $nh $true
+        $msOut = New-Object System.IO.MemoryStream
+        try { $work.Save($msOut, $jpegCodec, $encParams); $jb = $msOut.ToArray() } finally { $msOut.Dispose(); $work.Dispose() }
+        if ($resized -or $jb.Length -lt $raw.Length) { $newBytes = $jb }
+      }
+
+      if ($null -ne $newBytes -and ($resized -or $newExt -ne $ext -or $newBytes.Length -lt $raw.Length)) {
+        $targetName = $name
+        if ($newExt -ne $ext) {
+          $stem = $name.Substring(0, $name.Length - $ext.Length)
+          $cand = $stem + $newExt; $i = 1
+          while ($existingSet.Contains($cand) -or $outBlobs.Contains($cand)) { $cand = $stem + '_c' + $i + $newExt; $i += 1 }
+          $targetName = $cand
+          $renames[[System.IO.Path]::GetFileName($name)] = [System.IO.Path]::GetFileName($targetName)
+          [void]$existingSet.Add($targetName)
+        }
+        $outBlobs[$targetName] = $newBytes
+        $compressedImgs += 1
+        if ($convFake) { $pngConverted += 1 }
+      } else {
+        $outBlobs[$name] = $raw
+      }
+    } finally { $bmp.Dispose(); $msIn.Dispose() }
+  }
+} finally { $zin.Dispose() }
+
+if ($renames.Count -gt 0) {
+  $keys = @($outBlobs.Keys)
+  foreach ($k in $keys) {
+    if ($k.EndsWith('.rels')) {
+      $txt = [System.Text.Encoding]::UTF8.GetString($outBlobs[$k])
+      $changed = $false
+      foreach ($oldBn in $renames.Keys) {
+        $newBn = $renames[$oldBn]
+        $pat = '(?i)(Target="(?:[^"]*/)?)' + [regex]::Escape($oldBn) + '"'
+        $nt = [regex]::Replace($txt, $pat, { param($m) $m.Groups[1].Value + $newBn + '"' })
+        if ($nt -ne $txt) { $txt = $nt; $changed = $true }
+      }
+      if ($changed) { $outBlobs[$k] = [System.Text.Encoding]::UTF8.GetBytes($txt) }
+    }
+  }
+  if ($outBlobs.Contains('[Content_Types].xml')) {
+    $ct = [System.Text.Encoding]::UTF8.GetString($outBlobs['[Content_Types].xml'])
+    foreach ($oldBn in $renames.Keys) {
+      $ct = [regex]::Replace($ct, "(?i)<Override\b[^>]*PartName=[`"'][^`"']*/" + [regex]::Escape($oldBn) + "[`"'][^>]*/>", '')
+    }
+    if ($ct -notmatch "(?i)Extension=[`"']jpg[`"']") {
+      $ct = $ct.Replace('</Types>', '<Default Extension="jpg" ContentType="image/jpeg"/></Types>')
+    }
+    $outBlobs['[Content_Types].xml'] = [System.Text.Encoding]::UTF8.GetBytes($ct)
+  }
+}
+
+if (Test-Path -LiteralPath $dstPath) { Remove-Item -LiteralPath $dstPath -Force }
+$zout = [System.IO.Compression.ZipFile]::Open($dstPath, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+  foreach ($k in $outBlobs.Keys) {
+    $ek = [System.IO.Path]::GetExtension($k).ToLowerInvariant()
+    $lvl = if ($ek -in @('.jpg', '.jpeg', '.png', '.webp')) { [System.IO.Compression.CompressionLevel]::NoCompression } else { [System.IO.Compression.CompressionLevel]::Optimal }
+    $entry = $zout.CreateEntry($k, $lvl)
+    $s = $entry.Open()
+    try { $s.Write($outBlobs[$k], 0, $outBlobs[$k].Length) } finally { $s.Dispose() }
+  }
+} finally { $zout.Dispose() }
+
+$zchk = [System.IO.Compression.ZipFile]::OpenRead($dstPath)
+try {
+  $ctE = $zchk.GetEntry('[Content_Types].xml')
+  if (-not $ctE) { throw 'Missing [Content_Types].xml' }
+  $sr = New-Object System.IO.StreamReader($ctE.Open()); [void]([xml]$sr.ReadToEnd()); $sr.Dispose()
+  $mainXml = if ($isPpt) { 'ppt/presentation.xml' } else { 'word/document.xml' }
+  $mE = $zchk.GetEntry($mainXml)
+  if ($mE) { $sr2 = New-Object System.IO.StreamReader($mE.Open()); [void]([xml]$sr2.ReadToEnd()); $sr2.Dispose() }
+} finally { $zchk.Dispose() }
+
+$newSize = (Get-Item -LiteralPath $dstPath).Length
+$resObj = @{
+  ok = $true
+  engine = 'win_native'
+  origSize = $origSize
+  newSize = $newSize
+  totalImgs = $totalImgs
+  compressedImgs = $compressedImgs
+  pngConverted = $pngConverted
+}
+Write-Output ('SNAPKIT_JSON:' + ($resObj | ConvertTo-Json -Compress))
+`;
+}
+
+function buildPsOfficeConvertScript(srcPath, dstPath, isPpt) {
+  const cfgB64 = utf8ToBase64(JSON.stringify({ srcPath, dstPath, isPpt }));
+  return `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cfgB64}')) | ConvertFrom-Json
+if ($cfg.isPpt) {
+  $app = $null; $pres = $null
+  try {
+    $app = New-Object -ComObject PowerPoint.Application
+    $pres = $app.Presentations.Open($cfg.srcPath, $true, $false, $false)
+    $pres.SaveAs($cfg.dstPath, 24)
+  } finally {
+    if ($pres) { try { $pres.Close() } catch {} }
+    if ($app) { try { $app.Quit() } catch {} }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+  }
+} else {
+  $app = $null; $doc = $null
+  try {
+    $app = New-Object -ComObject Word.Application
+    $app.Visible = $false
+    $app.DisplayAlerts = 0
+    $doc = $app.Documents.Open($cfg.srcPath, $false, $true, $false, '')
+    $doc.SaveAs2($cfg.dstPath, 16)
+  } finally {
+    if ($doc) { try { $doc.Close($false) } catch {} }
+    if ($app) { try { $app.Quit($false) } catch {} }
+    [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+  }
+}
+Write-Output 'SNAPKIT_JSON:{"ok":true}'
+`;
+}
+
+async function convertLegacyToModern(srcPath, targetExt, tempDir, sofficePath, api) {
+  const info = splitPath(srcPath);
+  const convertedPath = joinPath(tempDir, `${info.stem}${targetExt}`);
+
+  if (sofficePath) {
+    const profileDir = joinPath(tempDir, `lo_${Date.now()}_${Math.floor(Math.random() * 1e5)}`);
+    await api.fs.mkdir(profileDir);
+    const encodedPath = profileDir
+      .replace(/\\/g, "/")
+      .split("/")
+      .map((seg, i) => (i === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
+      .join("/");
+    const uri = "file:///" + encodedPath;
+    const fmt = targetExt === ".pptx" ? "pptx" : "docx";
+    const res = await api.exec(
+      sofficePath,
+      ["--headless", `-env:UserInstallation=${uri}`, "--convert-to", fmt, "--outdir", tempDir, srcPath],
+      { timeoutMs: 120000 }
+    );
+    if (res.code === 0 && (await api.fs.exists(convertedPath))) {
+      return { ok: true, path: convertedPath, converter: "LibreOffice" };
+    }
+  }
+
+  // Fallback to local Microsoft Office COM if installed
+  const psFile = joinPath(tempDir, "office_convert.ps1");
+  await api.fs.writeText(psFile, buildPsOfficeConvertScript(srcPath, convertedPath, targetExt === ".pptx"));
+  const res = await api.exec(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile],
+    { timeoutMs: 120000 }
+  );
+  if (res.code === 0 && (await api.fs.exists(convertedPath))) {
+    return { ok: true, path: convertedPath, converter: "Office COM" };
+  }
+  return {
+    ok: false,
+    message: "未检测到 LibreOffice 或 Microsoft Office，无法转换旧版 .doc/.ppt"
+  };
+}
+
+async function compressModernDoc(srcPath, dstPath, ppi, pngToJpg, pyEngine, tempWorkDir, api) {
+  if (pyEngine) {
+    const res = await api.exec(
+      pyEngine.cmd,
+      [...pyEngine.prefix, "-c", PY_COMPRESS_SCRIPT, srcPath, dstPath, String(ppi), pngToJpg ? "1" : "0"],
+      { timeoutMs: 120000 }
+    );
+    if (res.code === 0) {
+      const parsed = extractMarkerJson(res.stdout);
+      if (parsed) {
+        if (parsed.ok) return parsed;
+        if (parsed.message) return parsed;
+      }
+    }
+    // Python execution failed unexpectedly -> fall back to Windows native
+  }
+
+  const psFile = joinPath(tempWorkDir, `compress_${Date.now()}_${Math.floor(Math.random() * 1e5)}.ps1`);
+  await api.fs.writeText(psFile, buildPsCompressScript({ srcPath, dstPath, ppi, pngToJpg }));
+  const res = await api.exec(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile],
+    { timeoutMs: 120000 }
+  );
+  if (res.code === 0) {
+    const parsed = extractMarkerJson(res.stdout);
+    if (parsed) {
+      if (parsed.message === "signed_doc") {
+        parsed.message = "文档包含数字签名，已跳过以免破坏签名";
+      }
+      if (parsed.engine === "win_native") parsed.engine = "Windows 原生 (.NET)";
+      return parsed;
+    }
+  }
+  const errLine = String(res.stderr || res.stdout || "压缩失败").trim().split(/\r?\n/)[0];
+  return { ok: false, message: errLine || "文档压缩失败" };
+}
+
+async function getTempWorkDir(api) {
+  const probe = await api.exec(
+    "powershell.exe",
+    ["-NoProfile", "-Command", "Write-Output ([System.IO.Path]::GetTempPath())"],
+    { timeoutMs: 10000 }
+  );
+  const baseTemp = (probe.stdout || "").trim().replace(/[\\/]+$/, "");
+  if (!baseTemp) return null;
+  const work = joinPath(baseTemp, `snapkit_doccomp_${Date.now()}_${Math.floor(Math.random() * 1e5)}`);
+  await api.fs.mkdir(work);
+  return work;
+}
+
+async function cleanupTempDir(dir, api) {
+  if (!dir) return;
+  await api.exec(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      `Remove-Item -LiteralPath '${dir.replace(/'/g, "''")}' -Recurse -Force -ErrorAction SilentlyContinue`
+    ],
+    { timeoutMs: 10000 }
+  );
+}
+
+export async function run({ context, inputs, api }) {
+  const rawFiles = Array.isArray(context.files) ? context.files : [];
+  const targets = [];
+  for (const f of rawFiles) {
+    const info = splitPath(f);
+    if (info.name.startsWith("~$")) continue;
+    if (MODERN_EXTS.includes(info.ext) || LEGACY_EXTS.includes(info.ext)) {
+      targets.push({ path: f, ...info });
+    }
+  }
+  if (targets.length === 0) {
+    return {
+      ok: false,
+      message: "请先在资源管理器中选中 Word 或 PPT 文件（.docx / .pptx / .doc / .ppt）"
+    };
+  }
+
+  const ppi = Number(inputs.ppi) || 150;
+  const outputMode = inputs.outputMode === "replace" ? "replace" : "copy";
+  const pngToJpg = inputs.pngToJpg !== false;
+
+  const tempWorkDir = await getTempWorkDir(api);
+  if (!tempWorkDir) {
+    return { ok: false, message: "无法创建临时工作目录" };
+  }
+
+  const pyEngine = await detectPythonPillow(api);
+  const hasLegacy = targets.some((t) => LEGACY_EXTS.includes(t.ext));
+  const sofficePath = hasLegacy ? await detectLibreOffice(api) : null;
+
+  const results = [];
+  let totalOrig = 0;
+  let totalNew = 0;
+  let usedEngine = pyEngine ? "Python + Pillow" : "Windows 原生 (.NET)";
+
+  try {
+    for (let idx = 0; idx < targets.length; idx += 1) {
+      const item = targets[idx];
+      const origStat = await api.fs.stat(item.path);
+      if (!origStat.exists || origStat.isDir) continue;
+      const origDiskSize = origStat.size;
+
+      const isLegacy = LEGACY_EXTS.includes(item.ext);
+      const modernExt = item.ext === ".ppt" || item.ext === ".pptx" ? ".pptx" : ".docx";
+      let inputForCompress = item.path;
+
+      if (isLegacy) {
+        const subDir = joinPath(tempWorkDir, `conv_${idx}`);
+        await api.fs.mkdir(subDir);
+        const conv = await convertLegacyToModern(item.path, modernExt, subDir, sofficePath, api);
+        if (!conv.ok) {
+          results.push({ ok: false, name: item.name, message: conv.message });
+          continue;
+        }
+        inputForCompress = conv.path;
+      }
+
+      const tmpOut = joinPath(tempWorkDir, `out_${idx}${modernExt}`);
+      const comp = await compressModernDoc(inputForCompress, tmpOut, ppi, pngToJpg, pyEngine, tempWorkDir, api);
+      if (!comp.ok) {
+        results.push({ ok: false, name: item.name, message: comp.message || "压缩失败" });
+        continue;
+      }
+      if (comp.engine) usedEngine = comp.engine;
+
+      const finalNewSize = comp.newSize;
+      // Avoid inflating an unchanged modern doc
+      if (!isLegacy && comp.compressedImgs === 0 && finalNewSize >= origDiskSize) {
+        results.push({
+          ok: true,
+          skipped: true,
+          name: item.name,
+          origSize: origDiskSize,
+          newSize: origDiskSize,
+          compressedImgs: 0,
+          pngConverted: 0,
+          outPath: item.path
+        });
+        totalOrig += origDiskSize;
+        totalNew += origDiskSize;
+        continue;
+      }
+
+      let finalPath = "";
+      try {
+        if (outputMode === "replace") {
+          const destSame = joinPath(item.dir, `${item.stem}${modernExt}`);
+          await api.trash(item.path);
+          if (isLegacy && (await api.fs.exists(destSame))) {
+            finalPath = await resolveUniqueTarget(item.dir, `${item.stem}_${ppi}ppi`, modernExt, api);
+          } else {
+            finalPath = destSame;
+          }
+          await api.fs.move(tmpOut, finalPath);
+        } else {
+          finalPath = await resolveUniqueTarget(item.dir, `${item.stem}_${ppi}ppi`, modernExt, api);
+          await api.fs.move(tmpOut, finalPath);
+        }
+      } catch (err) {
+        results.push({
+          ok: false,
+          name: item.name,
+          message: `写入失败（文件可能正被打开占用）: ${err && err.message ? err.message : ""}`
+        });
+        continue;
+      }
+
+      totalOrig += origDiskSize;
+      totalNew += finalNewSize;
+      results.push({
+        ok: true,
+        skipped: false,
+        name: item.name,
+        origSize: origDiskSize,
+        newSize: finalNewSize,
+        compressedImgs: comp.compressedImgs,
+        pngConverted: comp.pngConverted,
+        outPath: finalPath
+      });
+    }
+  } finally {
+    await cleanupTempDir(tempWorkDir, api);
+  }
+
+  const okItems = results.filter((r) => r.ok);
+  const failItems = results.filter((r) => !r.ok);
+
+  if (okItems.length === 0) {
+    return {
+      ok: false,
+      message: failItems[0] ? `${failItems[0].name}: ${failItems[0].message}` : "未完成任何文档压缩"
+    };
+  }
+
+  if (results.length === 1) {
+    const r = okItems[0];
+    const saved = Math.max(0, r.origSize - r.newSize);
+    const pct = r.origSize > 0 ? ((saved / r.origSize) * 100).toFixed(1) : "0.0";
+    return {
+      ok: true,
+      output: {
+        type: "view_kv",
+        title: r.skipped ? "文档已足够精简" : `已压缩至 ${ppi} ppi`,
+        items: [
+          { label: "文档", value: r.name, copyable: true },
+          {
+            label: "体积变化",
+            value: r.skipped
+              ? `${formatBytes(r.origSize)}（无需压缩）`
+              : `${formatBytes(r.origSize)} -> ${formatBytes(r.newSize)}（节省 ${pct}%）`,
+            copyable: true
+          },
+          {
+            label: "图片处理",
+            value: `优化 ${r.compressedImgs} 张` + (r.pngConverted > 0 ? `，假透明转 JPG ${r.pngConverted} 张` : ""),
+            copyable: false
+          },
+          { label: "执行引擎", value: usedEngine, copyable: false },
+          { label: "输出路径", value: r.outPath, copyable: true }
+        ]
+      }
+    };
+  }
+
+  const rows = results.map((r) => {
+    if (!r.ok) return [r.name, "-", "失败", r.message];
+    if (r.skipped) return [r.name, formatBytes(r.origSize), formatBytes(r.newSize), "已精简"];
+    const saved = Math.max(0, r.origSize - r.newSize);
+    const pct = r.origSize > 0 ? `${((saved / r.origSize) * 100).toFixed(1)}%` : "0%";
+    return [r.name, formatBytes(r.origSize), formatBytes(r.newSize), `-${pct}`];
+  });
+  const totalSaved = Math.max(0, totalOrig - totalNew);
+  const totalPct = totalOrig > 0 ? `${((totalSaved / totalOrig) * 100).toFixed(1)}%` : "0%";
+  rows.push(["合计", formatBytes(totalOrig), formatBytes(totalNew), `-${totalPct}`]);
+
+  return {
+    ok: true,
+    output: {
+      type: "view_table",
+      title: `文档图压缩完成（${okItems.length}/${results.length} · ${usedEngine}）`,
+      columns: ["文档", "原体积", "压缩后", "节省"],
+      rows
+    }
+  };
+}

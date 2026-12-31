@@ -267,14 +267,23 @@ inline JSValue api_exec(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
     }
   }
   std::string cwd;
+  ULONGLONG timeoutMs = 60000;
   if (argc > 2 && JS_IsObject(argv[2])) {
     JSValue cw = JS_GetPropertyStr(ctx, argv[2], "cwd");
     cwd = jsToString(ctx, cw);
     JS_FreeValue(ctx, cw);
+    JSValue tm = JS_GetPropertyStr(ctx, argv[2], "timeoutMs");
+    if (JS_IsNumber(tm)) {
+      double tv = 60000.0;
+      if (JS_ToFloat64(ctx, &tv, tm) == 0 && std::isfinite(tv) && tv > 0.0) {
+        timeoutMs = (ULONGLONG)std::clamp(tv, 5000.0, 300000.0);
+      }
+    }
+    JS_FreeValue(ctx, tm);
   }
   auto *env = (ExecEnv *)JS_GetContextOpaque(ctx);
   if (env) env->timeoutPaused = true;
-  sys::ExecResult r = sys::execHidden(cmd, args, cwd);
+  sys::ExecResult r = sys::execHidden(cmd, args, cwd, timeoutMs);
   if (env) {
     env->cpuDeadline = GetTickCount64() + 15000;
     env->timeoutPaused = false;

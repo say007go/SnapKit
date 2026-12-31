@@ -366,10 +366,82 @@ public:
     if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
   }
 
+  static bool isPluginHit(const std::string &hid) {
+    return hid.rfind("plugin_g:", 0) == 0 || hid.rfind("plugin_a:", 0) == 0;
+  }
+
+  static bool isGlobalPluginHit(const std::string &hid) {
+    return hid.rfind("plugin_g:", 0) == 0;
+  }
+
+  static std::string pluginIdFromHit(const std::string &hid) {
+    if (hid.rfind("plugin_g:", 0) == 0 || hid.rfind("plugin_a:", 0) == 0) return hid.substr(9);
+    return {};
+  }
+
+  void applyPluginOrder() {
+    if (!config || config->pluginOrder.empty()) return;
+    std::unordered_map<std::string, size_t> rank;
+    for (size_t i = 0; i < config->pluginOrder.size(); ++i) {
+      rank.emplace(config->pluginOrder[i], i);
+    }
+    std::stable_sort(plugins.begin(), plugins.end(), [&](const Plugin &a, const Plugin &b) {
+      auto ia = rank.find(a.manifest.id);
+      auto ib = rank.find(b.manifest.id);
+      size_t ra = (ia != rank.end()) ? ia->second : SIZE_MAX;
+      size_t rb = (ib != rank.end()) ? ib->second : SIZE_MAX;
+      if (ra != rb) return ra < rb;
+      return a.manifest.id < b.manifest.id;
+    });
+  }
+
+  void movePlugin(const std::string &fromHid, const std::string &toHid) {
+    if (!config || !isPluginHit(fromHid) || !isPluginHit(toHid) || fromHid == toHid) return;
+    if (isGlobalPluginHit(fromHid) != isGlobalPluginHit(toHid)) {
+      showToast("请在同一分组内排序");
+      return;
+    }
+    std::string fromId = pluginIdFromHit(fromHid);
+    std::string toId = pluginIdFromHit(toHid);
+    int fromIdx = -1, toIdx = -1;
+    for (int i = 0; i < (int)plugins.size(); ++i) {
+      if (plugins[i].manifest.id == fromId) fromIdx = i;
+      if (plugins[i].manifest.id == toId) toIdx = i;
+    }
+    if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return;
+
+    auto savedPlugins = plugins;
+    auto savedOrder = config->pluginOrder;
+    activeFormPlugin = nullptr;
+    Plugin moved = std::move(plugins[fromIdx]);
+    plugins.erase(plugins.begin() + fromIdx);
+    plugins.insert(plugins.begin() + toIdx, std::move(moved));
+
+    std::vector<std::string> nextOrder;
+    std::set<std::string> seen;
+    for (const auto &p : plugins) {
+      if (seen.insert(p.manifest.id).second) nextOrder.push_back(p.manifest.id);
+    }
+    for (const auto &oldId : savedOrder) {
+      if (seen.insert(oldId).second) nextOrder.push_back(oldId);
+    }
+    config->pluginOrder = std::move(nextOrder);
+    if (!config->save(configPath)) {
+      plugins = std::move(savedPlugins);
+      config->pluginOrder = std::move(savedOrder);
+      showToast("无法保存插件排序", true);
+      return;
+    }
+    hits.clear();
+    hoverId.clear();
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+  }
+
   void refreshPlugins() {
     std::string prevFormId = activeFormPlugin ? activeFormPlugin->manifest.id : "";
     activeFormPlugin = nullptr;
     plugins = loadAllPlugins(pluginsDir, cacheDir, &lastLoadErrors);
+    applyPluginOrder();
     if (!prevFormId.empty()) {
       for (auto &t : plugins) {
         if (t.manifest.id == prevFormId) {
@@ -863,17 +935,29 @@ public:
     if (hr == D2DERR_RECREATE_TARGET) releaseRenderResources();
   }
 
+  int effectiveColumns(float cw) const {
+    int desired = 3;
+    if (!config) desired = 3;
+    else if (config->columns == 0) desired = std::clamp((int)std::floor((cw + 6.f) / 80.f), 3, 6);
+    else desired = std::clamp(config->columns, 3, 6);
+    // Soft floor: keep each tile >= 54px wide (60px pitch with 6px gap), never below 3 cols
+    int maxFit = std::max(3, (int)std::floor((cw + 6.f) / 60.f));
+    return std::min(desired, maxFit);
+  }
+
   void paintGridSection(const d2d::Theme &th, const std::string &title,
-                        const std::vector<const Plugin *> &list, float x, float &y, float cw) {
+                        const std::vector<const Plugin *> &list, float x, float &y, float cw,
+                        bool isGlobalSec) {
     if (list.empty()) return;
     renderer.drawText(toWide(title), D2D1::RectF(x + 2.f, y, x + cw, y + 16.f), th.textSecondary,
                       11.f, 600);
     y += 22.f;
 
-    int cols = (config && config->columns == 4) ? 4 : 3;
+    int cols = effectiveColumns(cw);
     float gap = 6.f;
     float bw = (cw - gap * (cols - 1)) / cols;
     float bh = 68.f;
+    bool draggingAnyPlugin = isPluginHit(pressedId) && linkDragged;
 
     for (size_t i = 0; i < list.size(); ++i) {
       const Plugin *t = list[i];
@@ -884,15 +968,18 @@ public:
       D2D1_RECT_F brc = D2D1::RectF(bx, by, bx + bw, by + bh);
 
       auto [ready, reason] = checkRequirements(*t, context);
-      std::string hid = "plugin:" + t->manifest.id;
+      std::string hid = std::string(isGlobalSec ? "plugin_g:" : "plugin_a:") + t->manifest.id;
       hits.push_back({brc, hid, ready ? t->manifest.description : reason, !ready, false});
 
-      bool hov = ready && (hoverId == hid);
-      renderer.fillRR(brc, 6.f, hov ? th.surfaceCardHover : th.surfaceCard);
-      renderer.drawRR(brc, 6.f, hov ? th.strokeStrong : th.strokeSubtle, 1.f);
+      bool draggingSelf = draggingAnyPlugin && (pressedId == hid);
+      bool dropTarget = draggingAnyPlugin && (hoverId == hid) && (pressedId != hid) &&
+                        (isGlobalPluginHit(pressedId) == isGlobalSec);
+      bool hov = !draggingAnyPlugin && ready && (hoverId == hid);
+      renderer.fillRR(brc, 6.f, draggingSelf ? th.surfaceCardActive : (hov ? th.surfaceCardHover : th.surfaceCard));
+      renderer.drawRR(brc, 6.f, (draggingSelf || dropTarget) ? th.accent : (hov ? th.strokeStrong : th.strokeSubtle), 1.f);
 
-      auto icCol = !ready ? th.textDisabled : (hov ? th.accent : th.textPrimary);
-      auto txCol = !ready ? th.textDisabled : th.textPrimary;
+      auto icCol = (!ready || draggingSelf) ? th.textDisabled : (hov ? th.accent : th.textPrimary);
+      auto txCol = (!ready || draggingSelf) ? th.textDisabled : th.textPrimary;
       renderer.drawIcon(t->manifest.icon, bx + bw * 0.5f, by + 24.f, 20.f, icCol);
       renderer.drawText(toWide(t->manifest.name), D2D1::RectF(bx + 4.f, by + 42.f, bx + bw - 4.f, by + 62.f),
                         txCol, 12.f, 400, 1);
@@ -910,12 +997,12 @@ public:
       if (matchesCurrentApp(t, context.appName)) appList.push_back(&t);
     }
     bool showGlobal = appList.empty() || !config || config->showGlobalWhenContextMatches;
-    if (showGlobal) paintGridSection(th, "全局", globalList, x, y, cw);
+    if (showGlobal) paintGridSection(th, "全局", globalList, x, y, cw, true);
 
     std::string appLabel = !context.appDisplayName.empty()
                                ? context.appDisplayName
                                : (context.appName.empty() ? "当前应用" : context.appName);
-    paintGridSection(th, appLabel, appList, x, y, cw);
+    paintGridSection(th, appLabel, appList, x, y, cw, false);
 
     if (globalList.empty() && appList.empty()) {
       renderer.drawText(L"data/plugins/ 目录下暂无可用插件", D2D1::RectF(x, y + 20.f, x + cw, y + 50.f),
@@ -1234,7 +1321,8 @@ public:
                                                          : "跟随鼠标";
     paintSettingRowSelect(th, x, y, cw, "默认面板", config->defaultQuick ? "快捷" : "插件", "set_default", true); y += 44.f;
     paintSettingRowSelect(th, x, y, cw, "弹出位置", pTxt, "set_pos", false); y += 44.f;
-    paintSettingRowSelect(th, x, y, cw, "网格列数", std::to_string(config->columns) + " 列", "set_cols", false); y += 44.f;
+    std::string colTxt = config->columns == 0 ? "自动" : (std::to_string(config->columns) + " 列");
+    paintSettingRowSelect(th, x, y, cw, "网格列数", colTxt, "set_cols", false); y += 44.f;
     std::string tTxt = config->theme == "light" ? "浅色" : (config->theme == "dark" ? "深色" : "跟随系统");
     paintSettingRowSelect(th, x, y, cw, "外观主题", tTxt, "set_theme", false); y += 44.f;
     paintSettingRowToggle(th, x, y, cw, "失焦自动隐藏", config->hideOnBlur, "set_blur", false); y += 44.f;
@@ -1442,8 +1530,8 @@ public:
       return;
     }
 
-    if (id.rfind("plugin:", 0) == 0) {
-      std::string tid = id.substr(7);
+    if (isPluginHit(id)) {
+      std::string tid = pluginIdFromHit(id);
       for (auto &t : plugins) {
         if (t.manifest.id == tid) {
           if (t.manifest.mode == "form") openFormFor(t);
@@ -1611,9 +1699,23 @@ public:
       return;
     }
     if (id == "set_cols") {
-      std::vector<std::pair<std::string, std::string>> opts = {{"3", "3 列"}, {"4", "4 列"}};
+      std::vector<std::pair<std::string, std::string>> opts = {
+          {"0", "自动"}, {"3", "3 列"}, {"4", "4 列"}, {"5", "5 列"}, {"6", "6 列"}};
       int idx = popupChoice(opts, std::to_string(config->columns));
-      if (idx >= 0) { config->columns = (idx == 1) ? 4 : 3; saveAndNotify(); }
+      if (idx >= 0) {
+        config->columns = std::atoi(opts[idx].first.c_str());
+        RECT rc{};
+        float cw = 304.f;
+        if (hwnd && GetClientRect(hwnd, &rc)) {
+          cw = (rc.right - rc.left) * 96.f / getDpi() - 24.f;
+        }
+        int eff = effectiveColumns(cw);
+        if (config->columns > eff) {
+          saveAndNotify("已设为 " + std::to_string(config->columns) + " 列（拉宽面板后自动展开）");
+        } else {
+          saveAndNotify();
+        }
+      }
       return;
     }
     if (id == "set_theme") {

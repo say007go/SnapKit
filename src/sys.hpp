@@ -312,7 +312,8 @@ inline std::string ensureUtf8FromConsole(const std::string &raw) {
 }
 
 inline ExecResult execHidden(const std::string &cmd, const std::vector<std::string> &args,
-                             const std::string &cwd) {
+                             const std::string &cwd, ULONGLONG timeoutMs = 60000) {
+  timeoutMs = std::clamp<ULONGLONG>(timeoutMs, 5000, 300000);
   ExecResult res;
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
   HANDLE outR = nullptr, outW = nullptr, errR = nullptr, errW = nullptr;
@@ -371,7 +372,6 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
     }
   };
 
-  constexpr ULONGLONG kTimeoutMs = 60000;
   ULONGLONG startTick = GetTickCount64();
   bool timedOut = false;
   for (;;) {
@@ -379,7 +379,7 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
     drainPipe(errR, res.stderrStr);
     DWORD wr = WaitForSingleObject(pi.hProcess, 15);
     if (wr == WAIT_OBJECT_0) break;
-    if (GetTickCount64() - startTick >= kTimeoutMs) {
+    if (GetTickCount64() - startTick >= timeoutMs) {
       timedOut = true;
       TerminateProcess(pi.hProcess, 1);
       WaitForSingleObject(pi.hProcess, 1000);
@@ -391,7 +391,7 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
   if (timedOut) {
     res.code = -1;
     if (!res.stderrStr.empty()) res.stderrStr += "\n";
-    res.stderrStr += "命令执行超时 (60s)";
+    res.stderrStr += "命令执行超时 (" + std::to_string(timeoutMs / 1000) + "s)";
   } else {
     DWORD ec = 0;
     GetExitCodeProcess(pi.hProcess, &ec);

@@ -980,7 +980,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
       }
-      if (ui.linkId(ui.pressedId)>=0) {
+      if (ui.linkId(ui.pressedId)>=0 || ui.isPluginHit(ui.pressedId)) {
         float limit=5*ui.getDpi()/96.f;
         if (!ui.linkDragged && (std::abs(GET_X_LPARAM(lp)-ui.pressPoint.x)>limit ||
             std::abs(GET_Y_LPARAM(lp)-ui.pressPoint.y)>limit)) {
@@ -1007,32 +1007,42 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       float dipX = GET_X_LPARAM(lp) / scale;
       float dipY = GET_Y_LPARAM(lp) / scale;
       const auto *h = gApp->ui.hitTest(dipX, dipY);
-      std::string nid = (h && !h->disabled) ? h->id : "";
+      bool draggingPlugin = gApp->ui.isPluginHit(gApp->ui.pressedId) && gApp->ui.linkDragged;
+      std::string nid = (h && (!h->disabled || (draggingPlugin && gApp->ui.isPluginHit(h->id)))) ? h->id : "";
       bool needPaint = false;
       if (nid != gApp->ui.hoverId) {
         gApp->ui.hoverId = nid;
         needPaint = true;
       }
-      std::string ntip = h ? h->tooltip : "";
-      if (h && (!gApp->ui.hoverTip.empty() || !ntip.empty())) {
-        int idx = gApp->ui.linkId(nid);
-        if (idx >= 0 && idx < (int)gApp->ui.links.items.size()) {
-          if (!needPaint && gApp->ui.hoverTip.rfind(ntip + "\n", 0) == 0) {
-            ntip = gApp->ui.hoverTip;
-          } else {
-            ntip += "\n" + toUtf8(gApp->ui.links.resolve(gApp->ui.links.items[idx]));
-          }
-        }
-      }
-      if (ntip != gApp->ui.hoverTip) {
-        gApp->ui.hoverTip = ntip;
-        gApp->ui.hoverTipRc = h ? h->rc : D2D1::RectF();
+      if (gApp->ui.pointerBusy()) {
+        KillTimer(hwnd, TIMER_TOOLTIP);
+        gApp->ui.hoverTip.clear();
         if (gApp->ui.showHoverTip) {
           gApp->ui.showHoverTip = false;
           needPaint = true;
         }
-        if (!ntip.empty()) SetTimer(hwnd, TIMER_TOOLTIP, 350, nullptr);
-        else KillTimer(hwnd, TIMER_TOOLTIP);
+      } else {
+        std::string ntip = h ? h->tooltip : "";
+        if (h && (!gApp->ui.hoverTip.empty() || !ntip.empty())) {
+          int idx = gApp->ui.linkId(nid);
+          if (idx >= 0 && idx < (int)gApp->ui.links.items.size()) {
+            if (!needPaint && gApp->ui.hoverTip.rfind(ntip + "\n", 0) == 0) {
+              ntip = gApp->ui.hoverTip;
+            } else {
+              ntip += "\n" + toUtf8(gApp->ui.links.resolve(gApp->ui.links.items[idx]));
+            }
+          }
+        }
+        if (ntip != gApp->ui.hoverTip) {
+          gApp->ui.hoverTip = ntip;
+          gApp->ui.hoverTipRc = h ? h->rc : D2D1::RectF();
+          if (gApp->ui.showHoverTip) {
+            gApp->ui.showHoverTip = false;
+            needPaint = true;
+          }
+          if (!ntip.empty()) SetTimer(hwnd, TIMER_TOOLTIP, 350, nullptr);
+          else KillTimer(hwnd, TIMER_TOOLTIP);
+        }
       }
       if (needPaint) InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
@@ -1156,6 +1166,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       bool linkDragged=gApp->ui.linkDragged;
       std::string pid = std::move(gApp->ui.pressedId);
       gApp->ui.pressedId.clear();
+      gApp->ui.linkDragged=false;
       if (GetCapture() == hwnd) ReleaseCapture();
       if (!pid.empty()) {
         float scale = gApp->ui.getDpi() / 96.f;
@@ -1173,12 +1184,22 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           InvalidateRect(hwnd, nullptr, FALSE);
           return 0;
         }
+        if (gApp->ui.view == ui::ViewKind::Home && !gApp->ui.quick && gApp->ui.isPluginHit(pid) && linkDragged) {
+          if (h && h->id != pid && gApp->ui.isPluginHit(h->id)) {
+            gApp->ui.movePlugin(pid, h->id);
+          } else {
+            InvalidateRect(hwnd, nullptr, FALSE);
+          }
+          return 0;
+        }
         if (h && h->id!=pid && gApp->ui.shortcutsOpen()) {
           gApp->ui.moveLink(gApp->ui.linkId(pid),gApp->ui.linkId(h->id));
           return 0;
         }
         if (!linkDragged && h && h->id == pid) {
           gApp->ui.handleClick(dipX, dipY);
+        } else if (linkDragged) {
+          InvalidateRect(hwnd, nullptr, FALSE);
         }
       }
       return 0;
@@ -1413,15 +1434,15 @@ int runSelfTests() {
 
   auto plugins = loadAllPlugins(pluginsDir, cacheDir);
   emit("[TEST] Loaded " + std::to_string(plugins.size()) + " plugins from data/plugins/");
-  if (plugins.size() < 8) {
-    emit("[FAIL] Expected at least 8 built-in plugins, got " + std::to_string(plugins.size()));
+  if (plugins.size() < 9) {
+    emit("[FAIL] Expected at least 9 built-in plugins, got " + std::to_string(plugins.size()));
     writeFileUtf8(logPath, log);
     return 1;
   }
 
   std::set<std::string> ids;
   for (auto &t : plugins) ids.insert(t.manifest.id);
-  const char *expected[] = {"color-picker", "dissolve-folder", "filter-files", "open-install-dir", "quick-extract", "copy-file-path", "obsidian-clear-format", "swap-filenames"};
+  const char *expected[] = {"color-picker", "dissolve-folder", "doc-image-compressor", "filter-files", "open-install-dir", "quick-extract", "copy-file-path", "obsidian-clear-format", "swap-filenames"};
   for (const char *eid : expected) {
     if (!ids.count(eid)) {
       emit(std::string("[FAIL] Missing built-in plugin: ") + eid);
@@ -1429,7 +1450,7 @@ int runSelfTests() {
       return 1;
     }
   }
-  emit("[PASS] All 8 built-in plugins parsed & passed schema validation");
+  emit("[PASS] All 9 built-in plugins parsed & passed schema validation");
 
   // 1. Test QuickJS ES Module async execution + view_kv + context + inputs
   js::RuntimeHostCallbacks cb;
@@ -1520,15 +1541,22 @@ int runSelfTests() {
   Config cOut;
   cOut.defaultQuick = true;
   cOut.hotkey = "Ctrl";
+  cOut.columns = 6;
+  cOut.pluginOrder = {"open-install-dir", "color-picker"};
   cOut.launchAtStartup = true;
   cOut.hasPos = true;
   cOut.panelX = 420;
   cOut.panelY = 260;
   cOut.save(tmpCfg);
   Config cIn = Config::load(tmpCfg);
+  cOut.columns = 0;
+  cOut.save(tmpCfg);
+  Config cAuto = Config::load(tmpCfg);
   DeleteFileW(tmpCfg.c_str());
-  if (!cIn.defaultQuick || cIn.hotkey != "Ctrl" || !cIn.launchAtStartup || !cIn.hasPos ||
-      cIn.panelX != 420 || cIn.panelY != 260) {
+  if (!cIn.defaultQuick || cIn.hotkey != "Ctrl" || cIn.columns != 6 || cAuto.columns != 0 ||
+      cIn.pluginOrder.size() != 2 || cIn.pluginOrder[0] != "open-install-dir" ||
+      cIn.pluginOrder[1] != "color-picker" ||
+      !cIn.launchAtStartup || !cIn.hasPos || cIn.panelX != 420 || cIn.panelY != 260) {
     emit("[FAIL] Config save/load round-trip failed");
     writeFileUtf8(logPath, log);
     return 1;
@@ -1908,11 +1936,12 @@ int runSmokeTest(HINSTANCE hInst) {
   };
   // Inspect shell requests without running an elevated process.
   using Launch=ui::ShortcutStore::LaunchInfo;
-  auto menuFlags=[&](const ui::Shortcut &s,bool program){
+  auto menuFlags=[&](const ui::Shortcut &s,bool program,bool hasTarget){
     HMENU m=app.ui.makeLinkMenu(s);
     if (!m) return false;
     bool admin=GetMenuState(m,app.ui.adminCommand,MF_BYCOMMAND)!=UINT(-1);
-    bool correct=admin==program && GetMenuState(m,3,MF_BYCOMMAND)==UINT(-1);
+    bool copyPath=GetMenuState(m,app.ui.copyPathCommand,MF_BYCOMMAND)!=UINT(-1);
+    bool correct=admin==program && copyPath==hasTarget && GetMenuState(m,3,MF_BYCOMMAND)==UINT(-1);
     for (int n=0;n<GetMenuItemCount(m);++n) {
       wchar_t caption[128]{};
       GetMenuStringW(m,n,caption,128,MF_BYPOSITION);
@@ -1939,7 +1968,7 @@ int runSmokeTest(HINSTANCE hInst) {
     SHELLEXECUTEINFOW normal{sizeof(normal)},admin{sizeof(admin)};
     info.prepare(normal,hwnd,path,false);
     info.prepare(admin,hwnd,path,true);
-    ok=info.program && !info.missing && menuFlags(sample,true) && !normal.lpVerb &&
+    ok=info.program && !info.missing && menuFlags(sample,true,true) && !normal.lpVerb &&
        normal.lpFile==path && admin.lpVerb && !wcscmp(admin.lpVerb,L"runas") &&
        admin.lpFile==exe && admin.lpParameters && !wcscmp(admin.lpParameters,args) &&
        admin.lpDirectory==scratch && !Launch::absent(ERROR_CANCELLED) && !Launch::absent(ERROR_ACCESS_DENIED);
@@ -1949,7 +1978,7 @@ int runSmokeTest(HINSTANCE hInst) {
     for (auto target:{fakeDir,store.file,app.ui.pluginsDir,scratch+L"\\missing.exe"}) {
       if (!store.createLink(target,path)) return false;
       info=Launch::read(path);
-      ok=!info.program && info.missing==(target==scratch+L"\\missing.exe") && menuFlags(sample,false);
+      ok=!info.program && info.missing==(target==scratch+L"\\missing.exe") && menuFlags(sample,false,true);
       if (!store.deleteLocal(path.c_str()) || !ok) return false;
     }
     RemoveDirectoryW(fakeDir.c_str());
@@ -2052,6 +2081,57 @@ int runSmokeTest(HINSTANCE hInst) {
   app.ui.scrollY=app.config.mouseTrigger=="none" ? 168.f : 212.f;
   app.ui.paint();
   if (buttonX("set_default")<0 || buttonX("set_data")<0) return 17;
+  // Verify column modes (auto + 3..6) and narrow-panel soft floor
+  int savedCols = app.config.columns;
+  app.config.columns = 6;
+  if (app.ui.effectiveColumns(256.f) != 4 || app.ui.effectiveColumns(304.f) != 5 ||
+      app.ui.effectiveColumns(420.f) != 6) return 63;
+  app.config.columns = 0;
+  if (app.ui.effectiveColumns(256.f) != 3 || app.ui.effectiveColumns(356.f) != 4 ||
+      app.ui.effectiveColumns(480.f) != 6) return 64;
+  app.config.columns = savedCols;
+  // Verify plugin drag-to-reorder in isolated config file (never touch user config.json)
+  {
+    auto origCfgPath = app.ui.configPath;
+    auto origOrder = app.config.pluginOrder;
+    auto testCfgPath = baseDir + L"\\build_cache\\plugin-order-test-" + std::to_wstring(GetCurrentProcessId()) + L".json";
+    app.ui.configPath = testCfgPath;
+    app.config.unreadable = false;
+    app.config.pluginOrder.clear();
+    app.ui.context.appName = "explorer.exe";
+    app.ui.context.appDisplayName = "资源管理器";
+    app.ui.context.hasExplorerDir = true;
+    app.ui.refreshPlugins();
+    app.ui.switchTab(false);
+    app.ui.paint();
+    auto findHitPt = [&](const std::string &hid) -> LPARAM {
+      for (const auto &h : app.ui.hits) {
+        if (h.id == hid)
+          return MAKELPARAM(MulDiv(int((h.rc.left + h.rc.right) * 0.5f), dpi, 96),
+                            MulDiv(int((h.rc.top + h.rc.bottom) * 0.5f), dpi, 96));
+      }
+      return 0;
+    };
+    LPARAM g1 = findHitPt("plugin_g:color-picker");
+    LPARAM g2 = findHitPt("plugin_g:open-install-dir");
+    LPARAM a1 = findHitPt("plugin_a:dissolve-folder");
+    if (!g1 || !g2 || !a1) return 65;
+    // Cross-section drag must not reorder
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, g1);
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, a1);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, a1);
+    if (!app.config.pluginOrder.empty()) return 66;
+    // Same-section drag reorders & persists
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, g2);
+    SendMessageW(hwnd, WM_MOUSEMOVE, MK_LBUTTON, g1);
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, g1);
+    Config reloaded = Config::load(testCfgPath);
+    if (reloaded.pluginOrder.empty() || reloaded.pluginOrder[0] != "open-install-dir") return 67;
+    DeleteFileW(testCfgPath.c_str());
+    app.ui.configPath = origCfgPath;
+    app.config.pluginOrder = origOrder;
+    app.ui.refreshPlugins();
+  }
   app.ui.releaseRenderResources();
   app.ui.icons.clear();
   sys::trimWorkingSet();

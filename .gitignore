@@ -28,6 +28,10 @@ HANDOFF.local.md
 /data/plugins/dissolve-folder/*
 !/data/plugins/dissolve-folder/main.js
 !/data/plugins/dissolve-folder/plugin.json
+!/data/plugins/doc-image-compressor/
+/data/plugins/doc-image-compressor/*
+!/data/plugins/doc-image-compressor/main.js
+!/data/plugins/doc-image-compressor/plugin.json
 !/data/plugins/filter-files/
 /data/plugins/filter-files/*
 !/data/plugins/filter-files/main.js
