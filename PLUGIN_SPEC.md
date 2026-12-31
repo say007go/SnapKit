@@ -41,7 +41,7 @@ data/plugins/
 | `description` | `string` | 否 | 一句话用途说明，用于鼠标悬停 Plugintip（≤ 40 字符） |
 | `icon` | `string` | 是 | 必须在第 6 节内置 Fluent 图标白名单中 |
 | `category` | `string` | 否 | 分组标签，如 `"全局"`、`"文件"`、`"文本"`、`"开发"` |
-| `apps` | `string[]` | 是 | 生效的进程名列表。`["*"]` 表示全局显示；`["explorer.exe"]` 表示仅在资源管理器显示（不区分大小写） |
+| `apps` | `string[]` | 是 | 生效的进程名列表。`["*"]` 表示全局显示；`["explorer.exe"]` 表示文件管理器场景（自动兼容 Windows 资源管理器与 Arke）；也可显式指定如 `["arke.exe"]` 仅在单一进程生效（不区分大小写） |
 | `require` | `string[]` | 否 | 触发前置条件，可选值：`"clipboard"`、`"files"`、`"folders"`、`"explorer_dir"`（`"selection"` 暂未自动采集，请勿使用）。不满足时按钮置灰并提示原因 |
 | `mode` | `string` | 是 | 交互模式，仅允许 `"action"`、`"form"`、`"view"` 三种 |
 | `inputs` | `object[]` | `form` 时必填 | 声明式表单项列表（最多 5 项），由本体自动渲染为 Win11 风格表单 |
@@ -91,8 +91,8 @@ export async function run({ context, inputs, api }) {
 | `appName` | `string` | 唤起前活动窗口的进程名（如 `"explorer.exe"`、`"Code.exe"`） |
 | `appPath` | `string \| null` | 唤起前活动窗口的可执行文件完整路径 |
 | `windowTitle` | `string` | 唤起前活动窗口标题 |
-| `explorerDir` | `string \| null` | 若活动窗口为资源管理器，当前激活标签页所在的目录路径 |
-| `files` | `string[]` | 资源管理器中当前选中的文件/文件夹完整路径数组 |
+| `explorerDir` | `string \| null` | 若活动窗口为受支持的文件管理器（Windows 资源管理器或 Arke 文件夹视图），当前激活标签页/分栏所在的目录路径 |
+| `files` | `string[]` | 文件管理器中当前选中的文件/文件夹完整路径数组 |
 | `selection` | `string` | 预留字段（当前版本暂未自动采集，默认为空字符串；请勿在 `require` 中依赖它） |
 | `clipboard` | `string` | 当前剪贴板纯文本内容 |
 

@@ -768,11 +768,18 @@ inline bool isGlobalPlugin(const Plugin &t) {
   return false;
 }
 
+inline bool isSupportedFileManagerApp(const std::string &lowApp) {
+  return lowApp == "explorer.exe" || lowApp == "arke.exe";
+}
+
 inline bool matchesCurrentApp(const Plugin &t, const std::string &appName) {
   if (appName.empty()) return false;
   std::string cur = toLower(appName);
   for (auto &a : t.manifest.apps) {
-    if (a != "*" && toLower(a) == cur) return true;
+    if (a == "*") continue;
+    std::string rule = toLower(a);
+    if (rule == cur) return true;
+    if (rule == "explorer.exe" && isSupportedFileManagerApp(cur)) return true;
   }
   return false;
 }
@@ -781,7 +788,7 @@ inline std::pair<bool, std::string> checkRequirements(const Plugin &t, const Sna
   for (auto &r : t.manifest.require) {
     if (r == "selection" && ctx.selection.empty()) return {false, "需要先选中文本"};
     if (r == "clipboard" && ctx.clipboard.empty()) return {false, "剪贴板为空"};
-    if (r == "files" && ctx.files.empty()) return {false, "需在资源管理器中选中文件"};
+    if (r == "files" && ctx.files.empty()) return {false, "需在文件管理器中选中文件"};
     if (r == "folders") {
       bool hasFolder = ctx.folderChecked ? ctx.hasSelectedFolder : false;
       if (!ctx.folderChecked) {
@@ -793,9 +800,9 @@ inline std::pair<bool, std::string> checkRequirements(const Plugin &t, const Sna
           }
         }
       }
-      if (!hasFolder) return {false, "需在资源管理器中选中文件夹"};
+      if (!hasFolder) return {false, "需在文件管理器中选中文件夹"};
     }
-    if (r == "explorer_dir" && !ctx.hasExplorerDir) return {false, "仅在资源管理器窗口可用"};
+    if (r == "explorer_dir" && !ctx.hasExplorerDir) return {false, "仅在文件管理器窗口可用"};
   }
   return {true, ""};
 }

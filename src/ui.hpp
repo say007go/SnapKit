@@ -1462,7 +1462,7 @@ public:
   }
 
   void openDirectory(const std::wstring &path) {
-    if ((INT_PTR)ShellExecuteW(hwnd,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+    if (!sys::openFolderInFileManager(hwnd, path))
       showToast("无法打开目录",true);
   }
 
@@ -1648,7 +1648,7 @@ public:
       return;
     }
     if (id == "set_open_plugins") {
-      ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + pluginsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+      openDirectory(pluginsDir);
       return;
     }
     if (id == "set_open_cfg") {

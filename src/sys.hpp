@@ -11,6 +11,8 @@
 #include <shobjidl.h>
 #include <winhttp.h>
 
+#include <cstdlib>
+#include <mutex>
 #include <unordered_map>
 
 namespace sk::sys {
@@ -192,7 +194,220 @@ inline bool trashPath(const std::string &path, std::string &err) {
   return true;
 }
 
+// ============================================================================
+// Arke File Manager Integration (Official WM_COPYDATA JSON v1 Protocol)
+// ============================================================================
+inline constexpr ULONG_PTR ARKE_COPYDATA_MAGIC = 0x454B5241; // "ARKE"
+
+inline bool isArkeMainWindow(HWND hwnd) {
+  if (!hwnd) return false;
+  HWND root = GetAncestor(hwnd, GA_ROOT);
+  if (!root) root = hwnd;
+  wchar_t cls[64]{};
+  if (GetClassNameW(root, cls, 64) <= 0) return false;
+  return wcscmp(cls, L"ArkeWindow") == 0;
+}
+
+inline LRESULT CALLBACK arkeIpcWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == WM_NCCREATE) {
+    auto *cs = (const CREATESTRUCTW *)lp;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+    return TRUE;
+  }
+  if (msg == WM_COPYDATA) {
+    auto *cds = (const COPYDATASTRUCT *)lp;
+    auto *out = (std::string *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (out && cds && cds->dwData == ARKE_COPYDATA_MAGIC &&
+        cds->lpData && cds->cbData > 0 && cds->cbData <= 16 * 1024 * 1024) {
+      out->assign((const char *)cds->lpData, (size_t)cds->cbData);
+      return TRUE;
+    }
+    return FALSE;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+inline bool queryArkeViaCopyData(HWND targetHwnd, const std::string &reqJson,
+                                 std::string &replyJson, UINT timeoutMs = 1500) {
+  replyJson.clear();
+  if (!targetHwnd || reqJson.empty()) return false;
+  HWND root = GetAncestor(targetHwnd, GA_ROOT);
+  if (!root) root = targetHwnd;
+  if (!isArkeMainWindow(root)) return false;
+
+  static std::once_flag regOnce;
+  static const wchar_t *kClassName = L"SnapKitArkeIpcMsg";
+  HINSTANCE hInst = GetModuleHandleW(nullptr);
+  std::call_once(regOnce, [&]() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = arkeIpcWndProc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = kClassName;
+    RegisterClassW(&wc);
+  });
+
+  HWND msgWin = CreateWindowExW(0, kClassName, L"", 0, 0, 0, 0, 0,
+                                HWND_MESSAGE, nullptr, hInst, &replyJson);
+  if (!msgWin) return false;
+
+  COPYDATASTRUCT cds{};
+  cds.dwData = ARKE_COPYDATA_MAGIC;
+  cds.cbData = (DWORD)reqJson.size();
+  cds.lpData = (PVOID)reqJson.data();
+
+  DWORD_PTR res = 0;
+  LRESULT sent = SendMessageTimeoutW(root, WM_COPYDATA, (WPARAM)msgWin, (LPARAM)&cds,
+                                     SMTO_ABORTIFHUNG, timeoutMs, &res);
+  DestroyWindow(msgWin);
+  return sent != 0 && res != 0 && !replyJson.empty();
+}
+
+inline bool parseArkeStateJson(const std::string &replyJson, HWND targetHwnd,
+                               std::string &outDir, bool &outHasDir,
+                               std::vector<std::string> &outFiles) {
+  outDir.clear();
+  outHasDir = false;
+  outFiles.clear();
+
+  Json parsed;
+  if (!Json::parse(replyJson, parsed) || parsed.type != Json::Object) return false;
+  const Json *windows = parsed.find("windows");
+  if (!windows || windows->type != Json::Array || windows->arr.empty()) return false;
+
+  const Json *matchedWin = nullptr;
+  const Json *activeWin = nullptr;
+  uintptr_t wantHwnd = (uintptr_t)targetHwnd;
+  for (const auto &w : windows->arr) {
+    if (w.type != Json::Object) continue;
+    if (!activeWin && w.getBool("active", false)) activeWin = &w;
+    if (wantHwnd != 0) {
+      std::string hs = w.getStr("hwnd");
+      if (!hs.empty()) {
+        char *endPtr = nullptr;
+        unsigned long long val = std::strtoull(hs.c_str(), &endPtr, 16);
+        if (endPtr != hs.c_str() && (uintptr_t)val == wantHwnd) {
+          matchedWin = &w;
+          break;
+        }
+      }
+    }
+  }
+  const Json *win = matchedWin ? matchedWin : (activeWin ? activeWin : &windows->arr[0]);
+  if (!win || win->type != Json::Object) return false;
+
+  const Json *tabs = win->find("tabs");
+  if (!tabs || tabs->type != Json::Array || tabs->arr.empty()) return false;
+  const Json *tab = &tabs->arr[0];
+  for (const auto &t : tabs->arr) {
+    if (t.type == Json::Object && t.getBool("active", false)) {
+      tab = &t;
+      break;
+    }
+  }
+
+  const Json *panes = tab->find("panes");
+  if (!panes || panes->type != Json::Array || panes->arr.empty()) return false;
+  const Json *pane = &panes->arr[0];
+  for (const auto &p : panes->arr) {
+    if (p.type == Json::Object && p.getBool("active", false)) {
+      pane = &p;
+      break;
+    }
+  }
+
+  const Json *loc = pane->find("location");
+  if (!loc || loc->type != Json::Object) return false;
+  std::string kind = loc->getStr("kind");
+
+  auto readLocalSelection = [&](bool filterRemoteUrls) {
+    const Json *sel = pane->find("selection");
+    if (!sel || sel->type != Json::Array) return;
+    for (const auto &item : sel->arr) {
+      if (item.type != Json::String || item.str.empty()) continue;
+      if (filterRemoteUrls && item.str.find("://") != std::string::npos) continue;
+      outFiles.push_back(item.str);
+    }
+  };
+
+  if (kind == "folder") {
+    std::string p = loc->getStr("path");
+    if (!p.empty()) {
+      outDir = std::move(p);
+      outHasDir = true;
+    }
+    readLocalSelection(false);
+    return true;
+  }
+  if (kind == "search") {
+    // Search view has no single directory for folder-level filtering,
+    // but selected local files can still be acted upon by file plugins.
+    readLocalSelection(true);
+    return true;
+  }
+  // Virtual views (home, recycle_bin, archive, remote, other): safely empty.
+  return true;
+}
+
+inline bool openInArke(HWND arkeHwnd, const std::string &path, bool newTab,
+                       const std::vector<std::string> *selectNames,
+                       std::string *errOut = nullptr) {
+  if (!arkeHwnd || path.empty()) return false;
+  std::string normPath = path;
+  for (char &c : normPath)
+    if (c == '/') c = '\\';
+
+  Json req = Json::makeObj();
+  req.set("v", Json::makeNum(1));
+  req.set("cmd", Json::makeStr("open"));
+  req.set("path", Json::makeStr(normPath));
+  req.set("new_tab", Json::makeBool(newTab));
+  if (selectNames && !selectNames->empty()) {
+    Json arr = Json::makeArr();
+    for (const auto &n : *selectNames) {
+      if (!n.empty()) arr.arr.push_back(Json::makeStr(n));
+    }
+    if (!arr.arr.empty()) req.set("select", std::move(arr));
+  }
+
+  std::string reply;
+  if (!queryArkeViaCopyData(arkeHwnd, req.dump(0), reply, 2000)) {
+    if (errOut) *errOut = "无法与 Arke 通信（窗口无响应或权限隔离）";
+    return false;
+  }
+  Json parsed;
+  bool parsedOk = Json::parse(reply, parsed);
+  if (parsedOk && parsed.type == Json::Object && parsed.getBool("ok", false)) {
+    if (IsIconic(arkeHwnd)) ShowWindow(arkeHwnd, SW_RESTORE);
+    return true;
+  }
+  if (errOut) {
+    if (parsedOk && parsed.type == Json::Object) {
+      if (const Json *e = parsed.find("error"); e && e->type == Json::Object) {
+        std::string msg = e->getStr("message");
+        std::string code = e->getStr("code");
+        *errOut = !msg.empty() ? ("Arke 返回错误: " + msg)
+                               : (!code.empty() ? ("Arke 返回错误: " + code) : "Arke 操作失败");
+        return false;
+      }
+    }
+    *errOut = "Arke 返回格式异常";
+  }
+  return false;
+}
+
+inline bool openFolderInFileManager(HWND owner, const std::wstring &folderPath) {
+  if (folderPath.empty()) return false;
+  if (HWND arke = FindWindowW(L"ArkeWindow", nullptr)) {
+    if (openInArke(arke, toUtf8(folderPath), true, nullptr, nullptr)) return true;
+  }
+  return (INT_PTR)ShellExecuteW(owner, L"open", folderPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
+}
+
 inline void revealInExplorer(const std::string &path) {
+  if (path.empty()) return;
+  if (HWND arke = FindWindowW(L"ArkeWindow", nullptr)) {
+    if (openInArke(arke, path, true, nullptr, nullptr)) return;
+  }
   std::wstring arg = L"/select,\"" + toWide(path) + L"\"";
   ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
 }
@@ -712,7 +927,26 @@ inline bool queryExplorerContext(HWND targetHwnd, std::string &outDir,
 
 inline bool selectExplorerItems(HWND targetHwnd, const std::vector<std::string> &fileNames,
                                 std::string &err) {
-  if (!targetHwnd) { err = "未记录到活动资源管理器窗口"; return false; }
+  if (!targetHwnd) { err = "未记录到活动文件管理器窗口"; return false; }
+
+  HWND root = GetAncestor(targetHwnd, GA_ROOT);
+  if (!root) root = targetHwnd;
+  if (isArkeMainWindow(root)) {
+    std::string stateReply;
+    if (!queryArkeViaCopyData(root, R"({"v":1,"cmd":"state","selection":false})", stateReply, 1500)) {
+      err = "无法读取 Arke 当前目录（窗口无响应或权限隔离）";
+      return false;
+    }
+    std::string curDir;
+    bool hasDir = false;
+    std::vector<std::string> ignoredFiles;
+    if (!parseArkeStateJson(stateReply, root, curDir, hasDir, ignoredFiles) || !hasDir || curDir.empty()) {
+      err = "Arke 当前标签页不是本地文件夹";
+      return false;
+    }
+    return openInArke(root, curDir, false, &fileNames, &err);
+  }
+
   std::set<std::string> nameSet;
   for (auto &n : fileNames) nameSet.insert(toLower(n));
 
@@ -906,6 +1140,25 @@ inline SnapContext captureForegroundContext(HWND hwnd) {
       ctx.appPath.clear();
       ctx.hasAppPath = false;
       ctx.appDisplayName.clear();
+    }
+  } else if (toLower(ctx.appName) == "arke.exe") {
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    ctx.appDisplayName = "Arke";
+    if (isArkeMainWindow(root)) {
+      std::string reply;
+      if (queryArkeViaCopyData(root, R"({"v":1,"cmd":"state"})", reply, 1500)) {
+        std::string dir;
+        bool hasDir = false;
+        std::vector<std::string> files;
+        if (parseArkeStateJson(reply, root, dir, hasDir, files)) {
+          if (hasDir && !dir.empty()) {
+            ctx.explorerDir = std::move(dir);
+            ctx.hasExplorerDir = true;
+          }
+          ctx.files = std::move(files);
+        }
+      }
     }
   } else {
     ctx.appDisplayName = getAppDisplayName(ctx.appName, ctx.appPath);

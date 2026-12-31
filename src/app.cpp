@@ -786,8 +786,7 @@ void showTrayMenu() {
   } else if (cmd == ID_TRAY_DATA) {
     gApp->ui.openDirectory(gApp->ui.baseDir + L"\\data");
   } else if (cmd == ID_TRAY_TOOLS) {
-    ShellExecuteW(nullptr, L"open", L"explorer.exe",
-                  (L"\"" + gApp->ui.pluginsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    gApp->ui.openDirectory(gApp->ui.pluginsDir);
   } else if (cmd == ID_TRAY_RELOAD) {
     gApp->ui.refreshPlugins();
     gApp->ui.icons.clear();
@@ -1648,6 +1647,75 @@ int runSelfTests() {
       return 1;
     }
     emit("[PASS] parseHexColor (#RGB / #RRGGBB / invalid fallback) verified");
+  }
+
+  // 9. Test file-manager app matching (explorer.exe plugins match Arke; arke.exe-only stays scoped)
+  {
+    Plugin expPlugin, arkeOnlyPlugin, otherPlugin;
+    expPlugin.manifest.apps = {"explorer.exe"};
+    arkeOnlyPlugin.manifest.apps = {"arke.exe"};
+    otherPlugin.manifest.apps = {"notepad.exe"};
+    if (!matchesCurrentApp(expPlugin, "explorer.exe") ||
+        !matchesCurrentApp(expPlugin, "Arke.exe") ||
+        matchesCurrentApp(expPlugin, "notepad.exe") ||
+        !matchesCurrentApp(arkeOnlyPlugin, "arke.exe") ||
+        matchesCurrentApp(arkeOnlyPlugin, "explorer.exe") ||
+        matchesCurrentApp(otherPlugin, "arke.exe")) {
+      emit("[FAIL] matchesCurrentApp file-manager compatibility check failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    emit("[PASS] matchesCurrentApp (explorer.exe <-> arke.exe compatibility + scoping) verified");
+  }
+
+  // 10. Test Arke state JSON parser (hwnd match, dual-pane, folder, search, virtual views, malformed)
+  {
+    const std::string multiWinJson =
+        R"({"v":1,"windows":[)"
+        R"({"hwnd":"0x1111","active":true,"tabs":[{"active":true,"panes":[{"active":true,"location":{"kind":"home"},"selection":[]}]}]},)"
+        R"({"hwnd":"0x2222","active":false,"tabs":[)"
+        R"({"active":false,"panes":[{"active":true,"location":{"kind":"folder","path":"C:\\Other"},"selection":[]}]},)"
+        R"({"active":true,"panes":[)"
+        R"({"active":false,"location":{"kind":"folder","path":"D:\\Left"},"selection":[]},)"
+        R"({"active":true,"location":{"kind":"folder","path":"D:\\工作\\项目"},"selection":["D:\\工作\\项目\\报告.docx","D:\\工作\\项目\\附件"]})"
+        R"(]}]})"
+        R"(]})";
+    std::string dir;
+    bool hasDir = false;
+    std::vector<std::string> files;
+    if (!sys::parseArkeStateJson(multiWinJson, (HWND)(uintptr_t)0x2222, dir, hasDir, files) ||
+        !hasDir || dir != "D:\\工作\\项目" || files.size() != 2 ||
+        files[0] != "D:\\工作\\项目\\报告.docx" || files[1] != "D:\\工作\\项目\\附件") {
+      emit("[FAIL] parseArkeStateJson multi-window dual-pane folder test failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    const std::string searchJson =
+        R"({"v":1,"windows":[{"hwnd":"0x3333","active":true,"tabs":[{"active":true,"panes":[)"
+        R"({"active":true,"location":{"kind":"search","query":"pdf"},"selection":["D:\\Docs\\a.pdf","sftp://host/b.pdf"]})"
+        R"(]}]}]})";
+    if (!sys::parseArkeStateJson(searchJson, (HWND)(uintptr_t)0x3333, dir, hasDir, files) ||
+        hasDir || !dir.empty() || files.size() != 1 || files[0] != "D:\\Docs\\a.pdf") {
+      emit("[FAIL] parseArkeStateJson search view test failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    const std::string archiveJson =
+        R"({"v":1,"windows":[{"hwnd":"0x4444","active":true,"tabs":[{"active":true,"panes":[)"
+        R"({"active":true,"location":{"kind":"archive","path":"D:\\pack.zip","inside":""},"selection":[]})"
+        R"(]}]}]})";
+    if (!sys::parseArkeStateJson(archiveJson, (HWND)(uintptr_t)0x4444, dir, hasDir, files) ||
+        hasDir || !files.empty()) {
+      emit("[FAIL] parseArkeStateJson archive view test failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    if (sys::parseArkeStateJson("{broken", nullptr, dir, hasDir, files) || hasDir || !files.empty()) {
+      emit("[FAIL] parseArkeStateJson malformed input should return false");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    emit("[PASS] parseArkeStateJson (hwnd match, dual-pane, UTF-8 folder, search, archive, malformed) verified");
   }
 
   // Use a private scratch directory; never write to the user's shortcut list.
