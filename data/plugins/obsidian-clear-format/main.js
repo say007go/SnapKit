@@ -105,7 +105,7 @@ export async function run({ context, api }) {
     }
 
     if (selected === sentinel || !selected) {
-      await api.clipboard.writeText(prevClipboard);
+      if (prevClipboard) await api.clipboard.writeText(prevClipboard);
       return {
         ok: false,
         message: "未检测到选中文本，请先在 Obsidian 中选中要清除格式的文字"
@@ -114,7 +114,7 @@ export async function run({ context, api }) {
 
     const cleaned = clearMarkdownFormat(selected);
     if (cleaned === selected) {
-      await api.clipboard.writeText(prevClipboard);
+      if (prevClipboard) await api.clipboard.writeText(prevClipboard);
       return {
         ok: true,
         output: {
@@ -133,7 +133,7 @@ export async function run({ context, api }) {
     };
   } catch (err) {
     try {
-      await api.clipboard.writeText(prevClipboard);
+      if (prevClipboard) await api.clipboard.writeText(prevClipboard);
     } catch {
       // 忽略恢复剪贴板失败
     }

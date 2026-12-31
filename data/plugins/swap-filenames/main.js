@@ -30,6 +30,14 @@ function splitNameExt(name, isDir) {
 }
 
 async function detectIsDir(fullPath, dir, name, dirCache, api) {
+  if (api.fs && typeof api.fs.stat === "function") {
+    try {
+      const st = await api.fs.stat(fullPath);
+      if (st && st.exists) return Boolean(st.isDir);
+    } catch {
+      // 回退到旧检测路径
+    }
+  }
   const dirKey = normalizePath(dir).toLowerCase();
   if (dir && !dirCache.has(dirKey)) {
     try {

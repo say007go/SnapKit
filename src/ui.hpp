@@ -3,10 +3,16 @@
 #include "d2d.hpp"
 #include "js_engine.hpp"
 #include "sys.hpp"
+#include <atomic>
 #include <functional>
+#include <memory>
 #include "shortcuts.hpp"
 
 namespace sk::ui {
+
+constexpr UINT WM_SK_PLUGIN_DONE = WM_APP + 10;
+constexpr UINT WM_SK_PICK_COLOR = WM_APP + 11;
+constexpr UINT WM_SK_HIDE_PANEL = WM_APP + 12;
 
 enum class ViewKind { Home, Form, Result, Settings, CreatePlugin };
 
@@ -23,6 +29,8 @@ struct EditFieldCtrl {
   HWND hwnd = nullptr;
   D2D1_RECT_F dipRc{};
   bool multiline = false;
+  bool monospace = false;
+  bool stealth = false;
 };
 
 inline std::string formatHotkeyDisplay(const std::string &hk) {
@@ -83,7 +91,7 @@ inline std::string buildAiPluginPrompt(const std::string &mode, const std::strin
          "- context（只读）：{ appName, appPath, windowTitle, explorerDir, files: string[], clipboard }\n"
          "- api（须在 permissions 声明对应权限）：\n"
          "  - clipboard: api.clipboard.readText(), api.clipboard.writeText(text)\n"
-         "  - fs: api.fs.listDir(dir) -> [{ name, path, isDir, size }], api.fs.move(src, dst), api.fs.mkdir(dir), api.fs.exists(p), api.fs.readText(p), api.fs.writeText(p, text)\n"
+         "  - fs: api.fs.listDir(dir) -> [{ name, path, isDir, size }], api.fs.stat(p) -> { exists, isDir, size }, api.fs.move(src, dst), api.fs.mkdir(dir), api.fs.exists(p), api.fs.readText(p), api.fs.writeText(p, text)\n"
          "  - trash: api.trash(path) | reveal: api.reveal(path) | explorer: api.explorer.select(fileNames)\n"
          "  - color: api.pickColor() -> { hex, rgb, hsl } | null | url: api.openUrl(url)\n"
          "  - exec: api.exec(cmd, argsArray, { cwd? }) -> { code, stdout, stderr }\n"
@@ -110,6 +118,7 @@ public:
   std::vector<Plugin> plugins;
   std::vector<std::string> lastLoadErrors;
   SnapContext context;
+  bool contextCaptured = true;
   HWND prevHwnd = nullptr;
 
   ViewKind view = ViewKind::Home;
@@ -124,10 +133,18 @@ public:
   std::string createIdea;
 
   bool pinned = false;
-  bool blurPaused = false;
-  bool recordingHotkey = false;
+  std::atomic<bool> blurPaused{false};
+  std::atomic<bool> recordingHotkey{false};
   std::string recPendingMod;
   ULONGLONG recPendingTick = 0;
+
+  bool pluginRunning = false;
+  std::string runningPluginName;
+  std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+
+  ~PanelUI() {
+    if (alive) alive->store(false);
+  }
 
   std::string toastMsg;
   bool toastError = false;
@@ -136,6 +153,8 @@ public:
   float scrollY = 0.f;
   float contentHeight = 0.f;
   float lastBodyBottom = 294.f;
+  float sbDragStartY = 0.f;
+  float sbDragStartScroll = 0.f;
   std::string hoverId;
   std::string pressedId, rightTarget;
   POINT pressPoint{};
@@ -155,6 +174,8 @@ public:
   std::vector<EditFieldCtrl> edits;
   HFONT editFont = nullptr;
   float editFontDpi = 0.f;
+  HFONT editMonoFont = nullptr;
+  float editMonoFontDpi = 0.f;
   HBRUSH editBgBrush = nullptr;
   bool lastEditDark = false;
 
@@ -214,12 +235,31 @@ public:
     ShowScrollBar(eh, SB_VERT, (lineCount > visibleLines) ? TRUE : FALSE);
   }
 
+  static void applyPopupMenuTheme(bool dark) {
+    using SetPreferredAppModeFn = int(WINAPI *)(int);
+    using FlushMenuThemesFn = void(WINAPI *)();
+    static SetPreferredAppModeFn setMode = nullptr;
+    static FlushMenuThemesFn flushMenus = nullptr;
+    static bool tried = false;
+    if (!tried) {
+      tried = true;
+      HMODULE mod = LoadLibraryW(L"uxtheme.dll");
+      if (mod) {
+        setMode = (SetPreferredAppModeFn)GetProcAddress(mod, MAKEINTRESOURCEA(135));
+        flushMenus = (FlushMenuThemesFn)GetProcAddress(mod, MAKEINTRESOURCEA(136));
+      }
+    }
+    if (setMode) setMode(dark ? 2 /*ForceDark*/ : 3 /*ForceLight*/);
+    if (flushMenus) flushMenus();
+  }
+
   void applyDwmTheme() {
     if (!hwnd) return;
     BOOL dark = isDarkTheme() ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
     if (editBgBrush) { DeleteObject(editBgBrush); editBgBrush = nullptr; }
     lastEditDark = isDarkTheme();
+    applyPopupMenuTheme(lastEditDark);
     editBgBrush = CreateSolidBrush(lastEditDark ? RGB(36, 36, 36) : RGB(252, 252, 252));
     for (auto &e : edits) {
       if (e.hwnd) {
@@ -228,6 +268,11 @@ public:
         InvalidateRect(e.hwnd, nullptr, TRUE);
       }
     }
+  }
+
+  void releaseRenderResources() {
+    icons.releaseBitmaps();
+    renderer.releaseTarget();
   }
 
   void showToast(const std::string &msg, bool isErr = false, DWORD ms = 2200) {
@@ -357,30 +402,70 @@ public:
     setView(ViewKind::Form);
   }
 
-  void runPlugin(const Plugin &t, const std::map<std::string, Json> &inputs) {
-    js::RuntimeHostCallbacks cb;
-    cb.prevHwnd = prevHwnd;
-    cb.beforePickColor = [&]() {
-      blurPaused = true;
-      if (hwnd && IsWindowVisible(hwnd)) {
-        ShowWindow(hwnd, SW_HIDE);
-        Sleep(60); // Wait for DWM to composite panel away before desktop snapshot
-      }
-    };
-    cb.afterPickColor = [&](bool picked) {
-      if (hwnd && (picked || pinned)) {
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-      }
-      blurPaused = false;
-    };
-    cb.hidePanel = [&]() {
-      if (onHidePanel) onHidePanel();
-    };
+  struct PluginJob {
+    Plugin plugin;
+    SnapContext ctx;
+    std::map<std::string, Json> inputs;
+    HWND panelHwnd = nullptr;
+    HWND prevHwnd = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive;
+  };
 
-    SnapResult res = js::executePlugin(t, context, inputs, cb);
+  struct PluginDonePayload {
+    SnapResult res;
+    HWND prevHwnd = nullptr;
+  };
+
+  static DWORD WINAPI pluginWorkerProc(LPVOID param) {
+    auto *job = (PluginJob *)param;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    js::RuntimeHostCallbacks cb;
+    cb.prevHwnd = job->prevHwnd;
+    cb.pickColorOnUi = [job]() -> sys::PickedColor {
+      if (!job->alive->load() || !IsWindow(job->panelHwnd)) return {};
+      sys::PickedColor out{};
+      SendMessageW(job->panelHwnd, WM_SK_PICK_COLOR, 0, (LPARAM)&out);
+      return out;
+    };
+    cb.hidePanel = [job]() {
+      if (job->alive->load() && IsWindow(job->panelHwnd)) {
+        SendMessageW(job->panelHwnd, WM_SK_HIDE_PANEL, (WPARAM)job->prevHwnd, 0);
+      }
+    };
+    auto *payload = new PluginDonePayload{
+        js::executePlugin(job->plugin, job->ctx, job->inputs, cb), job->prevHwnd};
+    CoUninitialize();
+    if (job->alive->load() && IsWindow(job->panelHwnd)) {
+      if (!PostMessageW(job->panelHwnd, WM_SK_PLUGIN_DONE, 0, (LPARAM)payload)) delete payload;
+    } else {
+      delete payload;
+    }
+    delete job;
+    return 0;
+  }
+
+  sys::PickedColor runPickColorOnUi() {
+    blurPaused = true;
+    if (hwnd && IsWindowVisible(hwnd)) {
+      ShowWindow(hwnd, SW_HIDE);
+      Sleep(60); // Wait for DWM to composite panel away before desktop snapshot
+    }
+    sys::PickedColor pc = sys::pickScreenColor();
+    if (hwnd && (pc.ok || pinned)) {
+      ShowWindow(hwnd, SW_SHOW);
+      SetForegroundWindow(hwnd);
+    }
+    blurPaused = false;
+    return pc;
+  }
+
+  void handlePluginResult(SnapResult res, HWND targetPrevHwnd = nullptr) {
+    if (!targetPrevHwnd) targetPrevHwnd = prevHwnd;
+    pluginRunning = false;
+    runningPluginName.clear();
     if (!res.ok) {
       showToast(res.message, true, 3000);
+      if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
       return;
     }
     auto &o = res.output;
@@ -395,8 +480,9 @@ public:
       sys::clipboardWrite(o.text);
       showToast(o.message);
     } else if (o.type == "paste") {
+      if (targetPrevHwnd && IsWindow(targetPrevHwnd)) SetForegroundWindow(targetPrevHwnd);
       if (onHidePanel) onHidePanel();
-      sys::pasteTextToWindow(prevHwnd, o.text);
+      sys::pasteTextToWindow(targetPrevHwnd, o.text);
     } else if (o.type == "view_text" || o.type == "view_kv" || o.type == "view_list" ||
                o.type == "view_table") {
       hasPrevKvResult = false;
@@ -406,6 +492,37 @@ public:
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
       }
+    } else {
+      showToast("插件返回了不支持的输出类型: " + o.type, true, 3000);
+    }
+    if (hwnd) InvalidateRect(hwnd, nullptr, FALSE);
+  }
+
+  void runPlugin(const Plugin &t, const std::map<std::string, Json> &inputs) {
+    if (pluginRunning) {
+      showToast("正在执行「" + runningPluginName + "」，请稍候", false, 1500);
+      return;
+    }
+    if (!hwnd) {
+      js::RuntimeHostCallbacks cb;
+      cb.prevHwnd = prevHwnd;
+      cb.pickColorOnUi = [&]() { return runPickColorOnUi(); };
+      cb.hidePanel = [&]() { if (onHidePanel) onHidePanel(); };
+      handlePluginResult(js::executePlugin(t, context, inputs, cb));
+      return;
+    }
+    pluginRunning = true;
+    runningPluginName = t.manifest.name;
+    InvalidateRect(hwnd, nullptr, FALSE);
+    auto *job = new PluginJob{t, context, inputs, hwnd, prevHwnd, alive};
+    HANDLE hThread = CreateThread(nullptr, 0, pluginWorkerProc, job, 0, nullptr);
+    if (hThread) {
+      CloseHandle(hThread);
+    } else {
+      delete job;
+      pluginRunning = false;
+      runningPluginName.clear();
+      showToast("无法启动插件执行线程", true, 2500);
     }
   }
 
@@ -418,15 +535,16 @@ public:
         inputs[f.key] = Json::makeBool(formBoolVals[f.key]);
       } else if (f.type == "number") {
         std::string v = trim(formStrVals[f.key]);
-        if (f.required && v.empty()) { showToast("请填写 " + f.label, true); return; }
-        double num = 0.0;
-        if (!v.empty()) {
-          char *ep = nullptr;
-          num = std::strtod(v.c_str(), &ep);
-          if (ep == v.c_str() || *ep != '\0' || !std::isfinite(num)) {
-            showToast(f.label + " 必须为有效数字", true);
-            return;
-          }
+        if (v.empty()) {
+          if (f.required) { showToast("请填写 " + f.label, true); return; }
+          inputs[f.key] = Json::makeNull();
+          continue;
+        }
+        char *ep = nullptr;
+        double num = std::strtod(v.c_str(), &ep);
+        if (ep == v.c_str() || *ep != '\0' || !std::isfinite(num)) {
+          showToast(f.label + " 必须为有效数字", true);
+          return;
         }
         if (f.hasMin && num < f.minVal) {
           showToast(f.label + " 不能小于 " + Json::makeNum(f.minVal).dump(0), true);
@@ -448,7 +566,8 @@ public:
 
   void ensureEditControl(const std::string &key, const std::string &initText,
                          D2D1_RECT_F dipRc, bool multiline, float scale,
-                         const std::string &placeholder = "") {
+                         const std::string &placeholder = "", bool monospace = false,
+                         bool stealth = false) {
     float curDpi = scale * 96.f;
     if (!editFont || std::fabs(editFontDpi - curDpi) > 1.f) {
       if (editFont) DeleteObject(editFont);
@@ -456,13 +575,23 @@ public:
                              DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
       editFontDpi = curDpi;
       for (auto &e : edits) {
-        if (e.hwnd) SendMessageW(e.hwnd, WM_SETFONT, (WPARAM)editFont, TRUE);
+        if (e.hwnd && !e.monospace) SendMessageW(e.hwnd, WM_SETFONT, (WPARAM)editFont, TRUE);
       }
     }
+    if (monospace && (!editMonoFont || std::fabs(editMonoFontDpi - curDpi) > 1.f)) {
+      if (editMonoFont) DeleteObject(editMonoFont);
+      editMonoFont = CreateFontW(-(int)std::round(12.5f * scale), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                                 DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Consolas");
+      editMonoFontDpi = curDpi;
+      for (auto &e : edits) {
+        if (e.hwnd && e.monospace) SendMessageW(e.hwnd, WM_SETFONT, (WPARAM)editMonoFont, TRUE);
+      }
+    }
+    HFONT useFont = (monospace && editMonoFont) ? editMonoFont : editFont;
     int px = (int)std::round(dipRc.left * scale);
     int py = (int)std::round(dipRc.top * scale);
-    int pw = std::max(20, (int)std::round((dipRc.right - dipRc.left) * scale));
-    int ph = std::max(20, (int)std::round((dipRc.bottom - dipRc.top) * scale));
+    int pw = std::max(stealth ? 2 : 20, (int)std::round((dipRc.right - dipRc.left) * scale));
+    int ph = std::max(stealth ? 2 : 20, (int)std::round((dipRc.bottom - dipRc.top) * scale));
 
     for (auto &e : edits) {
       if (e.key == key && e.hwnd) {
@@ -471,6 +600,16 @@ public:
                       std::fabs(e.dipRc.right - dipRc.right) > 0.5f ||
                       std::fabs(e.dipRc.bottom - dipRc.bottom) > 0.5f);
         e.dipRc = dipRc;
+        if (e.stealth != stealth) {
+          e.stealth = stealth;
+          LONG_PTR ex = GetWindowLongPtrW(e.hwnd, GWL_EXSTYLE);
+          if (stealth) ex |= WS_EX_TRANSPARENT;
+          else ex &= ~WS_EX_TRANSPARENT;
+          SetWindowLongPtrW(e.hwnd, GWL_EXSTYLE, ex);
+          SetWindowPos(e.hwnd, nullptr, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+          SetLayeredWindowAttributes(e.hwnd, 0, stealth ? 0 : 255, LWA_ALPHA);
+        }
         BOOL shouldShow = (dipRc.top >= 38.f && dipRc.bottom <= lastBodyBottom) ? TRUE : FALSE;
         BOOL isVis = IsWindowVisible(e.hwnd);
         if (shouldShow != isVis) ShowWindow(e.hwnd, shouldShow ? SW_SHOW : SW_HIDE);
@@ -484,20 +623,21 @@ public:
     BOOL initialShow = (dipRc.top >= 38.f && dipRc.bottom <= lastBodyBottom) ? TRUE : FALSE;
     DWORD style = WS_CHILD | (initialShow ? WS_VISIBLE : 0) | WS_TABSTOP | ES_AUTOHSCROLL;
     if (multiline) style = WS_CHILD | (initialShow ? WS_VISIBLE : 0) | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_VSCROLL;
-    // WS_EX_LAYERED + LWA_ALPHA=255 prevents GDI EDIT from zeroing alpha over Win11 Acrylic DWM frame
+    DWORD exStyle = WS_EX_LAYERED | (stealth ? WS_EX_TRANSPARENT : 0);
+    // WS_EX_LAYERED + LWA_ALPHA prevents GDI EDIT from zeroing alpha over Win11 Acrylic DWM frame
     std::wstring initW = toWide(multiline ? toCrLf(initText) : initText);
-    HWND eh = CreateWindowExW(WS_EX_LAYERED, L"EDIT", initW.c_str(), style, px, py, pw, ph,
+    HWND eh = CreateWindowExW(exStyle, L"EDIT", initW.c_str(), style, px, py, pw, ph,
                               hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (eh) {
-      SetLayeredWindowAttributes(eh, 0, 255, LWA_ALPHA);
+      SetLayeredWindowAttributes(eh, 0, stealth ? 0 : 255, LWA_ALPHA);
       setEditWindowTheme(eh, isDarkTheme());
-      SendMessageW(eh, WM_SETFONT, (WPARAM)editFont, TRUE);
+      SendMessageW(eh, WM_SETFONT, (WPARAM)useFont, TRUE);
       if (multiline) updateEditScrollBar(eh);
       if (!multiline && !placeholder.empty()) {
         std::wstring phW = toWide(placeholder);
         SendMessageW(eh, EM_SETCUEBANNER, FALSE, (LPARAM)phW.c_str());
       }
-      edits.push_back({key, eh, dipRc, multiline});
+      edits.push_back({key, eh, dipRc, multiline, monospace, stealth});
       if (edits.size() == 1) SetFocus(eh);
     }
   }
@@ -534,10 +674,10 @@ public:
 
     float lx = 12.f;
     if (view != ViewKind::Home) {
-      D2D1_RECT_F backRc = D2D1::RectF(8, 5, 36, 33);
+      D2D1_RECT_F backRc = D2D1::RectF(8, 6, 36, 34);
       hits.push_back({backRc, "hdr_back", "返回", false, true});
       if (hoverId == "hdr_back") renderer.fillRR(backRc, 4.f, th.surfaceCardHover);
-      renderer.drawIcon("arrow-left", 22.f, 19.f, 15.f,
+      renderer.drawIcon("arrow-left", 22.f, 20.f, 15.f,
                         hoverId == "hdr_back" ? th.textPrimary : th.textSecondary);
       lx = 40.f;
     }
@@ -554,7 +694,7 @@ public:
     };
     float rx = W - 8.f;
     for (int i = 4; i >= 0; --i) {
-      D2D1_RECT_F brc = D2D1::RectF(rx - 28.f, 5.f, rx, 33.f);
+      D2D1_RECT_F brc = D2D1::RectF(rx - 28.f, 6.f, rx, 34.f);
       hits.push_back({brc, rbtns[i].id, rbtns[i].tip, false, true});
       bool hov = (hoverId == rbtns[i].id);
       if (rbtns[i].active || hov) {
@@ -562,7 +702,7 @@ public:
         if (rbtns[i].active) renderer.drawRR(brc, 4.f, th.strokeSubtle, 1.f);
       }
       auto col = rbtns[i].active ? th.accent : (hov ? th.textPrimary : th.textSecondary);
-      renderer.drawIcon(rbtns[i].icon, (brc.left + brc.right) * 0.5f, 19.f, 15.f, col, rbtns[i].rot);
+      renderer.drawIcon(rbtns[i].icon, (brc.left + brc.right) * 0.5f, 20.f, 15.f, col, rbtns[i].rot);
       rx -= 30.f;
     }
 
@@ -613,12 +753,32 @@ public:
     }
 
     contentHeight = (y + scrollY) - headerH + pad;
-    float maxScroll = std::max(0.f, contentHeight - (bodyBottom - headerH));
+    float bodyH = bodyBottom - headerH;
+    float maxScroll = std::max(0.f, contentHeight - bodyH);
     if (scrollY > maxScroll) {
       scrollY = maxScroll;
       InvalidateRect(hwnd,nullptr,FALSE);
     }
     if (scrollY < 0.f) scrollY = 0.f;
+
+    // Subtle Win11 Fluent overlay scrollbar (positioned inside HTCLIENT, left of 6px resize border)
+    if (maxScroll > 1.f && bodyH > 40.f) {
+      float trackTop = headerH + 4.f;
+      float trackBot = bodyBottom - 4.f;
+      float trackH = trackBot - trackTop;
+      float thumbH = std::max(24.f, trackH * (bodyH / std::max(contentHeight, bodyH)));
+      float thumbY = trackTop + (scrollY / maxScroll) * std::max(0.f, trackH - thumbH);
+      bool sbActive = (hoverId == "body_scrollbar" || pressedId == "body_scrollbar");
+      float sbW = sbActive ? 4.5f : 3.f;
+      float sbRight = W - 6.f;
+      D2D1_RECT_F sbThumb = D2D1::RectF(sbRight - sbW, thumbY, sbRight, thumbY + thumbH);
+      D2D1_RECT_F sbHit = D2D1::RectF(W - 11.5f, trackTop, W - 5.f, trackBot);
+      hits.push_back({sbHit, "body_scrollbar", "", false, false});
+      D2D1_COLOR_F sbCol = sbActive
+                               ? th.textSecondary
+                               : (th.dark ? d2d::rgba(255, 255, 255, 0.24f) : d2d::rgba(0, 0, 0, 0.22f));
+      renderer.fillRR(sbThumb, sbW * 0.5f, sbCol);
+    }
 
     renderer.rt->PopAxisAlignedClip();
 
@@ -645,7 +805,9 @@ public:
     renderer.brush->SetColor(hasApp ? th.accent : th.textDisabled);
     renderer.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(15.f, fcy), 3.f, 3.f), renderer.brush);
     std::string rightStatus;
-    if (!context.files.empty()) {
+    if (pluginRunning) {
+      rightStatus = "执行中...";
+    } else if (!context.files.empty()) {
       rightStatus = "已选 " + std::to_string(context.files.size()) + " 项";
     } else if (context.hasExplorerDir && !context.explorerDir.empty()) {
       size_t sl = context.explorerDir.find_last_of("\\/");
@@ -698,7 +860,7 @@ public:
     }
 
     HRESULT hr = renderer.rt->EndDraw();
-    if (hr == D2DERR_RECREATE_TARGET) renderer.releaseTarget();
+    if (hr == D2DERR_RECREATE_TARGET) releaseRenderResources();
   }
 
   void paintGridSection(const d2d::Theme &th, const std::string &title,
@@ -913,7 +1075,7 @@ public:
       renderer.drawRR(brc, 6.f, th.strokeStrong, 1.f);
       ensureEditControl("res_text", activeResult.text,
                         D2D1::RectF(brc.left + 6.f, brc.top + 6.f, brc.right - 6.f, brc.bottom - 5.f),
-                        true, scale);
+                        true, scale, "", activeResult.monospace);
       y += boxH + 10.f;
       paintButton(th, D2D1::RectF(x + cw - 84.f, y, x + cw, y + 32.f), "res_copy_text", "复制全部", true);
       y += 40.f;
@@ -929,12 +1091,18 @@ public:
           renderer.brush->SetColor(th.strokeSubtle);
           renderer.rt->DrawLine(D2D1::Point2F(x, ry), D2D1::Point2F(x + cw, ry), renderer.brush, 1.f);
         }
-        renderer.drawText(toWide(it.title), D2D1::RectF(x + 12.f, ry, x + cw * 0.48f, ry + rowH),
-                          th.textPrimary, 12.f, 400);
+        D2D1_RECT_F titleRc = D2D1::RectF(x + 12.f, ry, x + cw * 0.48f, ry + rowH);
+        renderer.drawText(toWide(it.title), titleRc, th.textPrimary, 12.f, 400);
+        if (renderer.measureTextWidth(toWide(it.title), 12.f, 400) > (titleRc.right - titleRc.left - 2.f)) {
+          hits.push_back({titleRc, "tip_list_t:" + std::to_string(i), it.title, false, false});
+        }
         std::string sub = !it.subtitle.empty() ? it.subtitle : it.value;
         float valRight = !it.value.empty() ? (x + cw - 38.f) : (x + cw - 12.f);
-        renderer.drawText(toWide(sub), D2D1::RectF(x + cw * 0.5f, ry, valRight, ry + rowH),
-                          th.textSecondary, 12.f, 400, 2);
+        D2D1_RECT_F subRc = D2D1::RectF(x + cw * 0.5f, ry, valRight, ry + rowH);
+        renderer.drawText(toWide(sub), subRc, th.textSecondary, 12.f, 400, 2);
+        if (!sub.empty() && renderer.measureTextWidth(toWide(sub), 12.f, 400) > (subRc.right - subRc.left - 2.f)) {
+          hits.push_back({subRc, "tip_list_s:" + std::to_string(i), sub, false, false});
+        }
         if (!it.value.empty()) {
           D2D1_RECT_F brc = D2D1::RectF(x + cw - 34.f, ry + 6.f, x + cw - 6.f, ry + 34.f);
           std::string hid = "res_list_copy:" + std::to_string(i);
@@ -962,9 +1130,16 @@ public:
         renderer.brush->SetColor(th.strokeSubtle);
         renderer.rt->DrawLine(D2D1::Point2F(x, ry), D2D1::Point2F(x + cw, ry), renderer.brush, 1.f);
         for (int c = 0; c < (int)activeResult.rows[r].size() && c < cols; ++c) {
-          renderer.drawText(toWide(activeResult.rows[r][c]),
-                            D2D1::RectF(x + c * colW + 8.f, ry, x + (c + 1) * colW - 8.f, ry + rowH),
-                            th.textPrimary, 12.f, 400);
+          D2D1_RECT_F cellRc = D2D1::RectF(x + c * colW + 8.f, ry, x + (c + 1) * colW - 8.f, ry + rowH);
+          const std::string &cellVal = activeResult.rows[r][c];
+          std::string cid = "res_tbl_copy:" + std::to_string(r) + ":" + std::to_string(c);
+          bool trunc = renderer.measureTextWidth(toWide(cellVal), 12.f, 400) > (cellRc.right - cellRc.left - 2.f);
+          hits.push_back({cellRc, cid, trunc ? cellVal : "点击复制", false, false});
+          if (hoverId == cid) {
+            renderer.fillRR(D2D1::RectF(cellRc.left - 4.f, ry + 3.f, cellRc.right + 4.f, ry + rowH - 3.f),
+                            4.f, th.surfaceCardHover);
+          }
+          renderer.drawText(toWide(cellVal), cellRc, th.textPrimary, 12.f, 400);
         }
       }
       y += totalH + 12.f;
@@ -1205,8 +1380,17 @@ public:
 
   void handleClick(float dipX, float dipY) {
     const HitItem *h = hitTest(dipX, dipY);
-    if (!h || h->disabled) return;
+    if (!h) return;
+    if (h->disabled) {
+      if (!h->tooltip.empty()) showToast(h->tooltip, false, 1800);
+      return;
+    }
     std::string id = h->id;
+    if (recordingHotkey && id != "set_hotkey") {
+      recordingHotkey = false;
+      recPendingMod.clear();
+      if (onHotkeyRecordingChanged) onHotkeyRecordingChanged(false);
+    }
 
     if (id=="tab_plugins" || id=="tab_quick") { switchTab(id=="tab_quick"); return; }
     if (shortcutsOpen()) {
@@ -1344,6 +1528,19 @@ public:
       if (idx < activeResult.listItems.size()) {
         sys::clipboardWrite(activeResult.listItems[idx].value);
         showToast("已复制到剪贴板");
+      }
+      return;
+    }
+    if (id.rfind("res_tbl_copy:", 0) == 0) {
+      std::string rest = id.substr(13);
+      size_t sep = rest.find(':');
+      if (sep != std::string::npos) {
+        size_t r = (size_t)std::atoi(rest.substr(0, sep).c_str());
+        size_t c = (size_t)std::atoi(rest.substr(sep + 1).c_str());
+        if (r < activeResult.rows.size() && c < activeResult.rows[r].size()) {
+          sys::clipboardWrite(activeResult.rows[r][c]);
+          showToast("已复制 " + activeResult.rows[r][c]);
+        }
       }
       return;
     }

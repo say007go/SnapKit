@@ -10,6 +10,10 @@
   }
   void switchTab(bool shortcuts) {
     quick = shortcuts;
+    if (!shortcuts && !contextCaptured) {
+      context = sys::captureForegroundContext(prevHwnd);
+      contextCaptured = true;
+    }
     setView(ViewKind::Home);
     SetFocus(hwnd);
   }
@@ -27,7 +31,9 @@
       showToast("保存失败，请刷新后重试",true);
       return false;
     }
-    icons.clear();
+    std::set<std::wstring> keep;
+    for (const auto &it:links.items) keep.insert(links.disk(it));
+    icons.prune(keep);
     hits.clear();
     hoverTip.clear();
     hoverId.clear();
@@ -110,12 +116,17 @@
     else pickLink(-1,group,choice);
   }
   static constexpr UINT moveBase=100;
-  HMENU makeLinkMenu(const std::wstring &current) const {
+  static constexpr UINT adminCommand=5;
+  HMENU makeLinkMenu(const Shortcut &item) const {
+    const auto &current=item.group;
     HMENU menu=CreatePopupMenu();
     if (!menu) return nullptr;
+    if (ShortcutStore::LaunchInfo::read(links.disk(item),true).program) {
+      AppendMenuW(menu,MF_STRING,adminCommand,L"以管理员身份运行");
+      AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    }
     AppendMenuW(menu,MF_STRING,1,L"重命名");
     AppendMenuW(menu,MF_STRING,2,L"打开所在位置");
-    AppendMenuW(menu,MF_STRING,3,L"重新定位");
     if (!links.groups.empty()) {
       HMENU sub=CreatePopupMenu();
       if (sub) {
@@ -140,7 +151,7 @@
   }
   void linkMenu(int i) {
     if (i<0 || i>=(int)links.items.size() || renameIndex>=0) return;
-    HMENU menu=makeLinkMenu(links.items[i].group);
+    HMENU menu=makeLinkMenu(links.items[i]);
     if (!menu) return;
     POINT pt{};
     GetCursorPos(&pt);
@@ -154,15 +165,13 @@
       if (k<=links.groups.size()) transferLink(i,k?links.groups[k-1]:L"");
       return;
     }
-    int choice=(int)command-1;
-
-    if (choice==0) {
+    if (command==adminCommand) { launchLink(i,true); return; }
+    if (command==1) {
       switchTab(true);
       renameIndex=i;
       query=toWide(links.items[i].name);
-    } else if (choice==1) sys::revealInExplorer(toUtf8(links.resolve(links.items[i])));
-    else if (choice==2) pickLink(i);
-    else if (choice==3) removeLink(i);
+    } else if (command==2) sys::revealInExplorer(toUtf8(links.resolve(links.items[i])));
+    else if (command==4) removeLink(i);
   }
   void finishRename() {
     if (renameIndex<0) return;
@@ -186,27 +195,49 @@
     hoverId.clear();
     InvalidateRect(hwnd,nullptr,FALSE);
   }
-  void launchLink(int i) {
+  void repairLink(int i) {
+    TASKDIALOG_BUTTON actions[]={{101,L"重新定位"},{102,L"移除快捷方式"}};
+    TASKDIALOGCONFIG dialog{sizeof(dialog)};
+    dialog.hwndParent=hwnd;
+    dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
+    dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;
+    dialog.pszWindowTitle=L"SnapKit";
+    dialog.pszMainInstruction=L"目标不存在或已移动";
+    std::wstring msg=L"找不到「"+toWide(links.items[i].name)+L"」的目标。请选择新位置，或从面板移除该快捷方式。";
+    dialog.pszContent=msg.c_str();
+    dialog.cButtons=2;
+    dialog.pButtons=actions;
+    dialog.nDefaultButton=IDCANCEL;
+    int choice=IDCANCEL;
+    blurPaused=true;
+    auto hr=TaskDialogIndirect(&dialog,&choice,nullptr,nullptr);
+    blurPaused=false;
+    if (FAILED(hr)) { showToast("无法显示修复选项，请刷新后重试",true); return; }
+    if (choice==101) pickLink(i);
+    else if (choice==102) removeLink(i);
+  }
+  void launchLink(int i,bool elevate=false) {
     if (i<0 || i>=(int)links.items.size()) return;
-    auto path=links.disk(links.items[i]);
+    const auto &s=links.items[i];
+    if (!links.unchanged(s)) { showToast("快捷方式已变动，请刷新",true); return; }
+    auto path=links.disk(s);
+    auto info=ShortcutStore::LaunchInfo::read(path);
+    if (info.missing) { repairLink(i); return; }
+    if (elevate && !info.program) { showToast("无法读取程序快捷方式",true); return; }
     SHELLEXECUTEINFOW se{sizeof(se)};
-    se.hwnd=hwnd;
-    se.fMask=SEE_MASK_FLAG_NO_UI;
-    se.lpFile=path.c_str();
-    se.nShow=SW_SHOWNORMAL;
+    info.prepare(se,hwnd,path,elevate);
     blurPaused=true;
     BOOL ok=ShellExecuteExW(&se);
     DWORD err=GetLastError();
     blurPaused=false;
-    if (ok) { if (!pinned && onHidePanel) onHidePanel(); }
-    else if (err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND) {
-      showToast("目标不存在或已移动",true);
-      UpdateWindow(hwnd);
-      int cmd=popupChoice({{"change","重新定位"},{"remove","移除快捷方式"}},"");
-      if (cmd==0) pickLink(i);
-      if (cmd==1) removeLink(i);
-    } else showToast("无法打开目标，请检查权限或文件关联",true);
+    if (ok) { if (!pinned && onHidePanel) onHidePanel(); return; }
+    if (err==ERROR_CANCELLED) return;
+    // Missing working directories or file associations do not imply a broken target.
+    if (ShortcutStore::LaunchInfo::absent(err) && ShortcutStore::LaunchInfo::read(path).missing)
+      repairLink(i);
+    else showToast("无法打开，请检查权限、工作目录或文件关联",true);
   }
+
   struct GroupRow { int index; float top,bottom; };
   std::vector<GroupRow> groupRows;
   float groupY=-1, groupStart=-1;
@@ -240,7 +271,7 @@
     }
     bool fresh=edits.empty();
     ensureEditControl("quick_input",toUtf8(query),bar?D2D1::RectF(x+30,55,x+cw-44,76):
-                      D2D1::RectF(-100,55,-70,76),false,scale);
+                      D2D1::RectF(x+30,55,x+52,76),false,scale,"",false,!bar);
     if (fresh && !edits.empty()) {
       SendMessageW(edits[0].hwnd,EM_SETLIMITTEXT,256,0);
       if (rename) SendMessageW(edits[0].hwnd,EM_SETSEL,0,-1);
@@ -319,19 +350,14 @@
       hit.top=std::max(hit.top,top);
       hits.push_back({hit,id,s.name,false,false});
       bool hov=hoverId==id;
-      renderer.fillRR(rc,6,hov?th.surfaceCardHover:th.surfaceCard);
-      renderer.drawRR(rc,6,hov && linkId(pressedId)>=0?th.accent:(hov?th.strokeStrong:th.strokeSubtle),1);
+      bool draggingSelf=(pressedId==id && linkDragged);
+      renderer.fillRR(rc,6,draggingSelf?th.surfaceCardActive:(hov?th.surfaceCardHover:th.surfaceCard));
+      renderer.drawRR(rc,6,draggingSelf?th.accent:(hov && linkId(pressedId)>=0?th.accent:(hov?th.strokeStrong:th.strokeSubtle)),1);
       float cx=bx+bw/2;
       if (!icons.draw(renderer.rt,path,D2D1::RectF(cx-11,by+13,cx+11,by+35)))
         renderer.drawIcon("link",cx,by+24,20,th.textPrimary);
-      auto label=toWide(s.name);
-      if (renderer.measureTextWidth(label,12,400)>bw-8) {
-        label.resize(std::min<size_t>(label.size(),32));
-        while (!label.empty() && renderer.measureTextWidth(label+L"…",12,400)>bw-8) label.pop_back();
-        if (!label.empty() && IS_HIGH_SURROGATE(label.back())) label.pop_back();
-        label+=L"…";
-      }
-      renderer.drawText(label,D2D1::RectF(bx+4,by+42,bx+bw-4,by+62),th.textPrimary,12,400,1);
+      renderer.drawText(toWide(s.name),D2D1::RectF(bx+4,by+42,bx+bw-4,by+62),
+                        draggingSelf?th.textSecondary:th.textPrimary,12,400,1);
     }
     finishGroup();
     int from=draggingGroup?groupId(pressedId):-1, to=groupTarget(groupY);

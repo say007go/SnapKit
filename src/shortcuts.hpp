@@ -3,6 +3,7 @@
 #include <shlwapi.h>
 #include <wincodec.h>
 #include <commctrl.h>
+#include <commoncontrols.h>
 #include <deque>
 
 namespace sk::ui {
@@ -58,14 +59,23 @@ struct ShortcutStore {
   std::wstring disk(const Shortcut &s) const { return parent(s)+L"\\"+s.filename; }
 
   // Preserve arguments, custom icons and working directories of existing links.
-  static bool createLink(const std::wstring &target,const std::wstring &dest) {
+  static bool createLink(const std::wstring &target,const std::wstring &dest,
+                         const std::wstring &finalDir={}) {
     if (linkFile(target)) return CopyFileW(target.c_str(),dest.c_str(),TRUE)!=FALSE;
     IShellLinkW *link=nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)))) return false;
     IPersistFile *pf=nullptr;
     bool ok=false;
     if (SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&pf)))) {
-      link->SetRelativePath(dest.c_str(),0);
+      std::wstring baseDir=finalDir.empty()?dest.substr(0,dest.find_last_of(L'\\')):finalDir;
+      DWORD targetAttr=GetFileAttributesW(target.c_str());
+      DWORD toAttr=(targetAttr!=INVALID_FILE_ATTRIBUTES && (targetAttr&FILE_ATTRIBUTE_DIRECTORY))
+                       ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+      wchar_t rel[MAX_PATH]{};
+      if (!baseDir.empty() && PathRelativePathToW(rel,baseDir.c_str(),FILE_ATTRIBUTE_DIRECTORY,
+                                                  target.c_str(),toAttr)) {
+        link->SetRelativePath(rel,0);
+      }
       if (!_wcsicmp(PathFindExtensionW(target.c_str()),L".exe")) {
         auto parent=target.substr(0,target.find_last_of(L'\\'));
         link->SetWorkingDirectory(parent.c_str());
@@ -76,6 +86,72 @@ struct ShortcutStore {
     link->Release();
     return ok;
   }
+  struct LaunchInfo {
+    std::wstring target, args, cwd;
+    int show=SW_SHOWNORMAL;
+    bool missing=false, program=false;
+    static std::wstring expand(const std::wstring &value) {
+      if (value.find(L'%')==std::wstring::npos) return value;
+      DWORD n=ExpandEnvironmentStringsW(value.c_str(),nullptr,0);
+      if (!n) return value;
+      std::wstring out(n,0);
+      if (ExpandEnvironmentStringsW(value.c_str(),out.data(),n)!=n) return value;
+      out.pop_back();
+      return out;
+    }
+    static bool absent(DWORD err) {
+      return err==ERROR_FILE_NOT_FOUND || err==ERROR_PATH_NOT_FOUND;
+    }
+    static LaunchInfo read(const std::wstring &path,bool forMenu=false) {
+      LaunchInfo result;
+      IShellLinkW *link=nullptr;
+      if (FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)))) return result;
+      IPersistFile *pf=nullptr;
+      std::wstring buf(32768,0);
+      if (SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&pf)))) {
+        if (SUCCEEDED(pf->Load(path.c_str(),STGM_READ)) &&
+            link->GetPath(buf.data(),(int)buf.size(),nullptr,0)==S_OK && buf[0]) {
+          result.target=expand(buf.c_str());
+          bool exe=!_wcsicmp(PathFindExtensionW(result.target.c_str()),L".exe");
+          // Shell namespace links without a filesystem path still open through Windows.
+          if ((!forMenu || exe) && !PathIsRelativeW(result.target.c_str())) {
+            DWORD attrs=GetFileAttributesW(result.target.c_str());
+            if (attrs==INVALID_FILE_ATTRIBUTES) result.missing=absent(GetLastError());
+            else if (exe && !(attrs&FILE_ATTRIBUTE_DIRECTORY)) {
+              buf[0]=0;
+              if (SUCCEEDED(link->GetArguments(buf.data(),(int)buf.size()))) {
+                result.args=buf.c_str();
+                buf[0]=0;
+                if (SUCCEEDED(link->GetWorkingDirectory(buf.data(),(int)buf.size()))) {
+                  result.cwd=expand(buf.c_str());
+                  link->GetShowCmd(&result.show);
+                  result.program=true;
+                }
+              }
+            }
+          }
+        }
+        pf->Release();
+      }
+      link->Release();
+      return result;
+    }
+    // All strings referenced by the shell request live in the caller's frame.
+    void prepare(SHELLEXECUTEINFOW &se,HWND owner,const std::wstring &path,bool elevate) const {
+      se.hwnd=owner;
+      se.fMask=SEE_MASK_FLAG_NO_UI;
+      se.lpFile=path.c_str();
+      se.nShow=SW_SHOWNORMAL;
+      if (elevate) {
+        se.lpVerb=L"runas";
+        se.lpFile=target.c_str();
+        se.lpParameters=args.empty()?nullptr:args.c_str();
+        se.lpDirectory=cwd.empty()?nullptr:cwd.c_str();
+        se.nShow=show;
+      }
+    }
+  };
+
   static std::wstring targetOf(const std::wstring &path) {
     IShellLinkW *link=nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)))) return {};
@@ -97,8 +173,12 @@ struct ShortcutStore {
   void arrange(std::vector<Shortcut> &list) const {
     std::map<std::wstring,size_t> ranks{{L"",0}};
     for (size_t i=0;i<groups.size();++i) ranks[groups[i]]=i+1;
+    auto rankOf=[&](const std::wstring &g) -> size_t {
+      auto it=ranks.find(g);
+      return it!=ranks.end()?it->second:groups.size()+1;
+    };
     std::stable_sort(list.begin(),list.end(),[&](auto &a,auto &b){
-      return ranks.at(a.group)<ranks.at(b.group);
+      return rankOf(a.group)<rankOf(b.group);
     });
   }
   std::string orderData(const std::vector<Shortcut> &list) const {
@@ -287,8 +367,10 @@ struct ShortcutStore {
       }
       return false;
     };
+    uint64_t nonce=GetTickCount64();
+    uint32_t seq=0;
     auto retire=[&](const Shortcut &old) {
-      auto from=disk(old), to=from+L".old-"+std::to_wstring(GetTickCount64());
+      auto from=disk(old), to=from+L".old-"+std::to_wstring(nonce)+L"-"+std::to_wstring(++seq);
       if (!moveLocal(from.c_str(),to.c_str())) return false;
       changes.push_back({from,to});
       retired.push_back(to);
@@ -320,8 +402,8 @@ struct ShortcutStore {
         s.filename=name+L".lnk";
         auto dest=disk(s);
         if (fresh) {
-          auto tmp=dir+L"\\.snapkit-"+std::to_wstring(GetTickCount64())+L".tmp";
-          if (exists(tmp) || !createLink(resolve(s),tmp)) return rollback();
+          auto tmp=dir+L"\\.snapkit-"+std::to_wstring(nonce)+L"-"+std::to_wstring(++seq)+L".tmp";
+          if (exists(tmp) || !createLink(resolve(s),tmp,parent(s))) return rollback();
           if (!moveLocal(tmp.c_str(),dest.c_str())) { deleteLocal(tmp.c_str()); return rollback(); }
           changes.push_back({L"",dest});
         } else if (old!=dest) {
@@ -344,50 +426,112 @@ struct ShortcutStore {
 };
 
 
-// Cache decoded pixels only. Direct2D targets are recreated each time the panel hides.
+// Cache decoded premultiplied pixels + per-RenderTarget D2D bitmaps.
 struct ShortcutIcons {
-  struct Pixels { UINT w=0,h=0; std::vector<BYTE> data; };
+  struct Pixels {
+    UINT w=0,h=0;
+    std::vector<BYTE> data;
+    ID2D1Bitmap *d2dBmp=nullptr;
+  };
   std::map<std::wstring,Pixels> cache;
   std::deque<std::wstring> fifo;
-  void clear() { cache.clear(); fifo.clear(); }
+  ID2D1RenderTarget *boundRt=nullptr;
+  IWICImagingFactory *wicFactory=nullptr;
+
+  ~ShortcutIcons() { clear(); }
+
+  void releaseBitmaps() {
+    for (auto &[k,p]:cache) {
+      if (p.d2dBmp) { p.d2dBmp->Release(); p.d2dBmp=nullptr; }
+    }
+    boundRt=nullptr;
+  }
+
+  void clear() {
+    releaseBitmaps();
+    cache.clear();
+    fifo.clear();
+    if (wicFactory) { wicFactory->Release(); wicFactory=nullptr; }
+  }
+
+  void prune(const std::set<std::wstring> &keep) {
+    for (auto it=cache.begin(); it!=cache.end(); ) {
+      if (!keep.count(it->first)) {
+        if (it->second.d2dBmp) it->second.d2dBmp->Release();
+        it=cache.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    fifo.erase(std::remove_if(fifo.begin(),fifo.end(),[&](const std::wstring &k){return !keep.count(k);}),fifo.end());
+  }
+
+  static HICON extractHighResIcon(const std::wstring &path) {
+    SHFILEINFOW info{};
+    UINT flags = SHGFI_SYSICONINDEX | SHGFI_LARGEICON;
+    if (PathIsUNCW(path.c_str()) || (path.size()>2 && GetDriveTypeW(path.substr(0,3).c_str())==DRIVE_REMOTE))
+      flags |= SHGFI_USEFILEATTRIBUTES;
+    auto list=(HIMAGELIST)SHGetFileInfoW(path.c_str(),FILE_ATTRIBUTE_NORMAL,&info,sizeof(info),flags);
+    if (!list) return nullptr;
+    IImageList *iml=nullptr;
+    if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE,IID_PPV_ARGS(&iml))) && iml) {
+      HICON hIcon=nullptr;
+      HRESULT hr=iml->GetIcon(info.iIcon,ILD_TRANSPARENT,&hIcon);
+      iml->Release();
+      if (SUCCEEDED(hr) && hIcon) return hIcon;
+    }
+    return ImageList_GetIcon(list,info.iIcon,ILD_TRANSPARENT);
+  }
+
   bool draw(ID2D1RenderTarget *rt, const std::wstring &path, D2D1_RECT_F rc) {
+    if (boundRt && boundRt!=rt) releaseBitmaps();
+    boundRt=rt;
     if (cache.size()>=96 && !cache.count(path)) {
-      cache.erase(fifo.front());
+      auto old=cache.find(fifo.front());
+      if (old!=cache.end()) {
+        if (old->second.d2dBmp) old->second.d2dBmp->Release();
+        cache.erase(old);
+      }
       fifo.pop_front();
     }
     auto [it,fresh] = cache.try_emplace(path);
     auto &p = it->second;
     if (fresh) {
       fifo.push_back(path);
-      SHFILEINFOW info{};
-      UINT flags = SHGFI_SYSICONINDEX | SHGFI_LARGEICON;
-      if (PathIsUNCW(path.c_str()) || (path.size()>2 && GetDriveTypeW(path.substr(0,3).c_str())==DRIVE_REMOTE))
-        flags |= SHGFI_USEFILEATTRIBUTES;
-      auto list=(HIMAGELIST)SHGetFileInfoW(path.c_str(),FILE_ATTRIBUTE_NORMAL,&info,sizeof(info),flags);
-      if (list) info.hIcon=ImageList_GetIcon(list,info.iIcon,ILD_TRANSPARENT);
-      if (info.hIcon) {
-        IWICImagingFactory *factory=nullptr;
-        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,
-                                      IID_PPV_ARGS(&factory)))) {
+      if (HICON hIcon=extractHighResIcon(path)) {
+        if (!wicFactory) {
+          CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&wicFactory));
+        }
+        if (wicFactory) {
           IWICBitmap *bmp=nullptr;
-          if (SUCCEEDED(factory->CreateBitmapFromHICON(info.hIcon,&bmp))) {
+          if (SUCCEEDED(wicFactory->CreateBitmapFromHICON(hIcon,&bmp))) {
             if (SUCCEEDED(bmp->GetSize(&p.w,&p.h)) && p.w<=256 && p.h<=256) {
               p.data.resize(p.w*p.h*4);
-              if (FAILED(bmp->CopyPixels(nullptr,p.w*4,(UINT)p.data.size(),p.data.data()))) p.data.clear();
+              IWICFormatConverter *conv=nullptr;
+              bool copied=false;
+              if (SUCCEEDED(wicFactory->CreateFormatConverter(&conv)) && conv) {
+                if (SUCCEEDED(conv->Initialize(bmp,GUID_WICPixelFormat32bppPBGRA,WICBitmapDitherTypeNone,
+                                               nullptr,0.f,WICBitmapPaletteTypeCustom))) {
+                  copied=SUCCEEDED(conv->CopyPixels(nullptr,p.w*4,(UINT)p.data.size(),p.data.data()));
+                }
+                conv->Release();
+              }
+              if (!copied && FAILED(bmp->CopyPixels(nullptr,p.w*4,(UINT)p.data.size(),p.data.data()))) {
+                p.data.clear();
+              }
             }
             bmp->Release();
           }
-          factory->Release();
         }
-        DestroyIcon(info.hIcon);
+        DestroyIcon(hIcon);
       }
     }
     if (p.data.empty()) return false;
-    ID2D1Bitmap *bmp=nullptr;
-    auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
-    if (FAILED(rt->CreateBitmap(D2D1::SizeU(p.w,p.h),p.data.data(),4*p.w,props,&bmp))) return false;
-    rt->DrawBitmap(bmp,rc);
-    bmp->Release();
+    if (!p.d2dBmp) {
+      auto props=D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED));
+      if (FAILED(rt->CreateBitmap(D2D1::SizeU(p.w,p.h),p.data.data(),4*p.w,props,&p.d2dBmp))) return false;
+    }
+    rt->DrawBitmap(p.d2dBmp,rc,1.f,D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     return true;
   }
 };

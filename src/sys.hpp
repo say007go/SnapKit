@@ -11,6 +11,8 @@
 #include <shobjidl.h>
 #include <winhttp.h>
 
+#include <unordered_map>
+
 namespace sk::sys {
 
 inline void trimWorkingSet() {
@@ -54,12 +56,18 @@ inline bool openClipboardWithRetry() {
   return false;
 }
 
-inline std::string clipboardRead() {
+inline std::string clipboardRead(size_t maxChars = 0) {
+  if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return {};
   if (!openClipboardWithRetry()) return {};
   std::string out;
   if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
     if (auto *p = (const wchar_t *)GlobalLock(h)) {
-      out = toUtf8(p);
+      if (maxChars > 0) {
+        size_t len = wcsnlen(p, maxChars);
+        out = toUtf8(std::wstring(p, len));
+      } else {
+        out = toUtf8(p);
+      }
       GlobalUnlock(h);
     }
   }
@@ -104,9 +112,25 @@ struct DirEntry {
   uint64_t size = 0;
 };
 
+struct FileStat {
+  bool exists = false;
+  bool isDir = false;
+  uint64_t size = 0;
+};
+
 inline bool fsExists(const std::string &path) {
   DWORD attr = GetFileAttributesW(toWide(path).c_str());
   return attr != INVALID_FILE_ATTRIBUTES;
+}
+
+inline FileStat fsStat(const std::string &path) {
+  FileStat st{};
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(toWide(path).c_str(), GetFileExInfoStandard, &fad)) return st;
+  st.exists = true;
+  st.isDir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+  st.size = st.isDir ? 0 : ((uint64_t(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow);
+  return st;
 }
 
 inline bool fsListDir(const std::string &dirPath, std::vector<DirEntry> &out, std::string &err) {
@@ -173,8 +197,16 @@ inline void revealInExplorer(const std::string &path) {
   ShellExecuteW(nullptr, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
-inline void openUrl(const std::string &url) {
-  ShellExecuteW(nullptr, L"open", toWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+inline bool isHttpOrHttpsUrl(const std::string &url) {
+  std::string t = trim(url);
+  std::string low = toLower(t);
+  return low.rfind("http://", 0) == 0 || low.rfind("https://", 0) == 0;
+}
+
+inline bool openUrl(const std::string &url) {
+  std::string t = trim(url);
+  if (!isHttpOrHttpsUrl(t)) return false;
+  return (INT_PTR)ShellExecuteW(nullptr, L"open", toWide(t).c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
 }
 
 inline std::string pickPathDialog(HWND owner, bool isFolder, bool keepLink=false) {
@@ -295,13 +327,15 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
     cmdLine += quoteWinArg(toWide(a));
   }
 
+  HANDLE nulIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_HIDE;
   si.hStdOutput = outW;
   si.hStdError = errW;
-  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  si.hStdInput = (nulIn != INVALID_HANDLE_VALUE) ? nulIn : nullptr;
 
   PROCESS_INFORMATION pi{};
   std::wstring wcwd = cwd.empty() ? getExeDir() : toWide(cwd);
@@ -312,6 +346,7 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
                            CREATE_NO_WINDOW, nullptr, wcwd.c_str(), &si, &pi);
   CloseHandle(outW);
   CloseHandle(errW);
+  if (nulIn != INVALID_HANDLE_VALUE) CloseHandle(nulIn);
 
   if (!ok) {
     CloseHandle(outR);
@@ -321,6 +356,7 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
     return res;
   }
 
+  constexpr size_t kMaxExecStream = 16 * 1024 * 1024;
   auto drainPipe = [](HANDLE h, std::string &dst) {
     char buf[4096];
     DWORD avail = 0;
@@ -328,7 +364,10 @@ inline ExecResult execHidden(const std::string &cmd, const std::vector<std::stri
       DWORD toRead = avail < sizeof(buf) ? avail : (DWORD)sizeof(buf);
       DWORD n = 0;
       if (!ReadFile(h, buf, toRead, &n, nullptr) || n == 0) break;
-      dst.append(buf, n);
+      if (dst.size() < kMaxExecStream) {
+        size_t keep = std::min<size_t>(n, kMaxExecStream - dst.size());
+        dst.append(buf, keep);
+      }
     }
   };
 
@@ -382,15 +421,22 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
                             const std::string &body,
                             const std::vector<std::pair<std::string, std::string>> &headers) {
   HttpResult r;
-  std::wstring wurl = toWide(url);
+  std::string trimmedUrl = trim(url);
+  if (!isHttpOrHttpsUrl(trimmedUrl)) {
+    r.error = "仅支持 http:// 或 https:// 协议";
+    return r;
+  }
+  std::wstring wurl = toWide(trimmedUrl);
   URL_COMPONENTS uc{};
   uc.dwStructSize = sizeof(uc);
-  wchar_t host[256]{}, path[2048]{};
-  uc.lpszHostName = host;
-  uc.dwHostNameLength = 256;
-  uc.lpszUrlPath = path;
-  uc.dwUrlPathLength = 2048;
-  if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc)) {
+  std::vector<wchar_t> hostBuf(std::max<size_t>(256, wurl.size() + 1), 0);
+  std::vector<wchar_t> pathBuf(std::max<size_t>(2048, wurl.size() + 1), 0);
+  uc.lpszHostName = hostBuf.data();
+  uc.dwHostNameLength = (DWORD)hostBuf.size();
+  uc.lpszUrlPath = pathBuf.data();
+  uc.dwUrlPathLength = (DWORD)pathBuf.size();
+  if (!WinHttpCrackUrl(wurl.c_str(), 0, 0, &uc) ||
+      (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) {
     r.error = "无效的 URL";
     return r;
   }
@@ -403,12 +449,16 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
   }
   if (!hSess) { r.error = "WinHTTP 初始化失败"; return r; }
   WinHttpSetTimeouts(hSess, 5000, 5000, 10000, 10000);
-  HINTERNET hConn = WinHttpConnect(hSess, host, uc.nPort, 0);
+#ifdef WINHTTP_OPTION_DECOMPRESSION
+  DWORD decomp = WINHTTP_DECOMPRESSION_FLAG_ALL;
+  WinHttpSetOption(hSess, WINHTTP_OPTION_DECOMPRESSION, &decomp, sizeof(decomp));
+#endif
+  HINTERNET hConn = WinHttpConnect(hSess, hostBuf.data(), uc.nPort, 0);
   if (!hConn) { WinHttpCloseHandle(hSess); r.error = "连接主机失败"; return r; }
 
   DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
   std::wstring wmethod = toWide(method.empty() ? "GET" : method);
-  HINTERNET hReq = WinHttpOpenRequest(hConn, wmethod.c_str(), path, nullptr,
+  HINTERNET hReq = WinHttpOpenRequest(hConn, wmethod.c_str(), pathBuf.data(), nullptr,
                                       WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   if (!hReq) {
     WinHttpCloseHandle(hConn);
@@ -418,7 +468,17 @@ inline HttpResult httpFetch(const std::string &url, const std::string &method,
   }
 
   std::wstring hdrs;
-  for (auto &kv : headers) hdrs += toWide(kv.first + ": " + kv.second + "\r\n");
+  for (auto &kv : headers) {
+    if (kv.first.find('\r') != std::string::npos || kv.first.find('\n') != std::string::npos ||
+        kv.second.find('\r') != std::string::npos || kv.second.find('\n') != std::string::npos) {
+      WinHttpCloseHandle(hReq);
+      WinHttpCloseHandle(hConn);
+      WinHttpCloseHandle(hSess);
+      r.error = "请求头包含非法换行字符";
+      return r;
+    }
+    hdrs += toWide(kv.first + ": " + kv.second + "\r\n");
+  }
 
   BOOL sent = WinHttpSendRequest(hReq, hdrs.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdrs.c_str(),
                                  (DWORD)hdrs.size(),
@@ -745,6 +805,12 @@ inline std::string getAppDisplayName(const std::string &appName, const std::stri
   if (low == "taskmgr.exe") return "任务管理器";
 
   if (!appPath.empty()) {
+    static std::unordered_map<std::string, std::string> displayNameCache;
+    std::string cacheKey = toLower(appPath);
+    if (auto it = displayNameCache.find(cacheKey); it != displayNameCache.end()) {
+      return it->second;
+    }
+    std::string resolved;
     std::wstring wp = toWide(appPath);
     DWORD handle = 0;
     DWORD sz = GetFileVersionInfoSizeW(wp.c_str(), &handle);
@@ -773,19 +839,24 @@ inline std::string getAppDisplayName(const std::string &appName, const std::stri
             UINT vlen = 0;
             if (VerQueryValueW(buf.data(), sub, (LPVOID *)&val, &vlen) && val && vlen > 0) {
               std::string s = trim(toUtf8(val));
-              if (!s.empty()) return s;
+              if (!s.empty()) { resolved = std::move(s); break; }
             }
           }
+          if (!resolved.empty()) break;
         }
       }
     }
+    if (resolved.empty()) resolved = appName.empty() ? "当前应用" : appName;
+    if (displayNameCache.size() >= 128) displayNameCache.clear();
+    displayNameCache[cacheKey] = resolved;
+    return resolved;
   }
   return appName.empty() ? "当前应用" : appName;
 }
 
 inline SnapContext captureForegroundContext(HWND hwnd) {
   SnapContext ctx;
-  ctx.clipboard = clipboardRead();
+  ctx.clipboard = clipboardRead(524288);
   if (!hwnd) return ctx;
 
   wchar_t titleBuf[512]{};
@@ -839,6 +910,14 @@ inline SnapContext captureForegroundContext(HWND hwnd) {
   } else {
     ctx.appDisplayName = getAppDisplayName(ctx.appName, ctx.appPath);
   }
+  ctx.folderChecked = true;
+  for (const auto &p : ctx.files) {
+    DWORD attr = GetFileAttributesW(toWide(p).c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+      ctx.hasSelectedFolder = true;
+      break;
+    }
+  }
   return ctx;
 }
 
@@ -872,6 +951,22 @@ inline PickedColor colorRefToPicked(COLORREF c) {
   return {true, hexBuf, rgbBuf, hslBuf};
 }
 
+inline float getMonitorDpiSys(HMONITOR hm, HWND fallbackHwnd) {
+  using GetDpiForMonitorFn = HRESULT(WINAPI *)(HMONITOR, int, UINT *, UINT *);
+  static GetDpiForMonitorFn fn = nullptr;
+  static bool tried = false;
+  if (!tried) {
+    tried = true;
+    HMODULE mod = LoadLibraryW(L"shcore.dll");
+    if (mod) fn = (GetDpiForMonitorFn)GetProcAddress(mod, "GetDpiForMonitor");
+  }
+  if (fn && hm) {
+    UINT dx = 96, dy = 96;
+    if (SUCCEEDED(fn(hm, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx > 0) return (float)dx;
+  }
+  return fallbackHwnd ? (float)GetDpiForWindow(fallbackHwnd) : 96.f;
+}
+
 struct EyedropperState {
   bool ready = false;
   bool done = false;
@@ -886,6 +981,91 @@ struct EyedropperState {
   HDC bufDC = nullptr;
   HBITMAP bufBmp = nullptr;
   HGDIOBJ bufOld = nullptr;
+  RECT prevCardRc{};
+  bool hasPrevCard = false;
+  float cachedScale = 0.f;
+  HFONT fHex = nullptr;
+  HFONT fRgb = nullptr;
+  HBRUSH cardBg = nullptr;
+  HPEN cardPen = nullptr;
+  HPEN gridPen = nullptr;
+  HBRUSH blkBr = nullptr;
+  HBRUSH whtBr = nullptr;
+  HBRUSH swBorder = nullptr;
+
+  void releaseGdiCache() {
+    if (fHex) { DeleteObject(fHex); fHex = nullptr; }
+    if (fRgb) { DeleteObject(fRgb); fRgb = nullptr; }
+    if (cardBg) { DeleteObject(cardBg); cardBg = nullptr; }
+    if (cardPen) { DeleteObject(cardPen); cardPen = nullptr; }
+    if (gridPen) { DeleteObject(gridPen); gridPen = nullptr; }
+    if (blkBr) { DeleteObject(blkBr); blkBr = nullptr; }
+    if (whtBr) { DeleteObject(whtBr); whtBr = nullptr; }
+    if (swBorder) { DeleteObject(swBorder); swBorder = nullptr; }
+    cachedScale = 0.f;
+  }
+
+  void ensureGdiCache(float scale) {
+    if (std::fabs(cachedScale - scale) < 0.01f && fHex) return;
+    releaseGdiCache();
+    auto S = [&](float v) { return std::max(1, (int)std::round(v * scale)); };
+    fHex = CreateFontW(-S(13.f), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                       CLEARTYPE_QUALITY, 0, L"Consolas");
+    fRgb = CreateFontW(-S(10.5f), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
+                       CLEARTYPE_QUALITY, 0, L"Consolas");
+    cardBg = CreateSolidBrush(RGB(28, 28, 28));
+    cardPen = CreatePen(PS_SOLID, S(1.f), RGB(96, 96, 96));
+    gridPen = CreatePen(PS_SOLID, 1, RGB(60, 60, 60));
+    blkBr = CreateSolidBrush(RGB(0, 0, 0));
+    whtBr = CreateSolidBrush(RGB(255, 255, 255));
+    swBorder = CreateSolidBrush(RGB(140, 140, 140));
+    cachedScale = scale;
+  }
+
+  RECT computeCardRect(HWND hwnd, float &outScale, int &outCell, int &outPad, int &outInfoH) const {
+    POINT spt{vx + curPt.x, vy + curPt.y};
+    HMONITOR hm = MonitorFromPoint(spt, MONITOR_DEFAULTTONEAREST);
+    outScale = std::max(1.0f, getMonitorDpiSys(hm, hwnd) / 96.f);
+    auto S = [&](float v) { return std::max(1, (int)std::round(v * outScale)); };
+    MONITORINFO mi{sizeof(mi)};
+    RECT monRc{0, 0, vw, vh};
+    if (GetMonitorInfoW(hm, &mi)) {
+      monRc.left = mi.rcMonitor.left - vx;
+      monRc.top = mi.rcMonitor.top - vy;
+      monRc.right = mi.rcMonitor.right - vx;
+      monRc.bottom = mi.rcMonitor.bottom - vy;
+    }
+    constexpr int kGrid = 11;
+    outCell = S(11.f);
+    int gridPx = outCell * kGrid;
+    outPad = S(8.f);
+    outInfoH = S(34.f);
+    int cardW = gridPx + outPad * 2;
+    int cardH = gridPx + outPad * 3 + outInfoH;
+    int offset = S(20.f);
+
+    int bx = curPt.x + offset;
+    int by = curPt.y + offset;
+    if (bx + cardW > monRc.right - S(8.f)) bx = curPt.x - offset - cardW;
+    if (by + cardH > monRc.bottom - S(8.f)) by = curPt.y - offset - cardH;
+    bx = std::max<int>(monRc.left + S(4.f), std::min<int>(bx, monRc.right - cardW - S(4.f)));
+    by = std::max<int>(monRc.top + S(4.f), std::min<int>(by, monRc.bottom - cardH - S(4.f)));
+    return RECT{bx, by, bx + cardW, by + cardH};
+  }
+
+  void invalidateCard(HWND hwnd) {
+    float sc = 1.f;
+    int cell = 11, pad = 8, infoH = 34;
+    RECT nextRc = computeCardRect(hwnd, sc, cell, pad, infoH);
+    InflateRect(&nextRc, 4, 4);
+    if (hasPrevCard) {
+      RECT dirty{};
+      UnionRect(&dirty, &prevCardRc, &nextRc);
+      InvalidateRect(hwnd, &dirty, FALSE);
+    } else {
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
+  }
 
   COLORREF pixelAt(int cx, int cy) const {
     if (!pixels || vw <= 0 || vh <= 0) return 0;
@@ -920,7 +1100,7 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
       POINT pt{};
       GetCursorPos(&pt);
       st->updateFromScreenPoint(pt);
-      InvalidateRect(hwnd, nullptr, FALSE);
+      st->invalidateCard(hwnd);
       return 0;
     }
     case WM_LBUTTONDOWN: {
@@ -964,7 +1144,7 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         pt.y = std::max(st->vy, std::min((int)pt.y + dy, st->vy + st->vh - 1));
         SetCursorPos(pt.x, pt.y);
         st->updateFromScreenPoint(pt);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        st->invalidateCard(hwnd);
         return 0;
       }
       return 0;
@@ -974,58 +1154,42 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
       HDC dc = BeginPaint(hwnd, &ps);
       HDC drawDC = st->bufDC ? st->bufDC : dc;
 
+      RECT dirty = ps.rcPaint;
+      if (dirty.right <= dirty.left || dirty.bottom <= dirty.top) {
+        dirty = {0, 0, st->vw, st->vh};
+      }
+      int dw = dirty.right - dirty.left;
+      int dh = dirty.bottom - dirty.top;
+
       if (st->snapDC) {
-        BitBlt(drawDC, 0, 0, st->vw, st->vh, st->snapDC, 0, 0, SRCCOPY);
+        BitBlt(drawDC, dirty.left, dirty.top, dw, dh, st->snapDC, dirty.left, dirty.top, SRCCOPY);
       }
 
-      // Compute DPI scale for the monitor under cursor
-      POINT spt{st->vx + st->curPt.x, st->vy + st->curPt.y};
-      float scale = std::max(1.0f, (float)GetDpiForWindow(hwnd) / 96.f);
+      float scale = 1.f;
+      int cell = 11, pad = 8, infoH = 34;
+      RECT cardRc = st->computeCardRect(hwnd, scale, cell, pad, infoH);
+      st->ensureGdiCache(scale);
       auto S = [&](float v) { return std::max(1, (int)std::round(v * scale)); };
 
-      HMONITOR hm = MonitorFromPoint(spt, MONITOR_DEFAULTTONEAREST);
-      MONITORINFO mi{sizeof(mi)};
-      RECT monRc{0, 0, st->vw, st->vh};
-      if (GetMonitorInfoW(hm, &mi)) {
-        monRc.left = mi.rcMonitor.left - st->vx;
-        monRc.top = mi.rcMonitor.top - st->vy;
-        monRc.right = mi.rcMonitor.right - st->vx;
-        monRc.bottom = mi.rcMonitor.bottom - st->vy;
-      }
-
-      // Magnifier card layout (11x11 pixel grid + color swatch + HEX/RGB)
       constexpr int kGrid = 11;
       constexpr int kHalf = kGrid / 2;
-      int cell = S(11.f);
       int gridPx = cell * kGrid;
-      int pad = S(8.f);
-      int infoH = S(34.f);
-      int cardW = gridPx + pad * 2;
-      int cardH = gridPx + pad * 3 + infoH;
-      int offset = S(20.f);
-
-      int bx = st->curPt.x + offset;
-      int by = st->curPt.y + offset;
-      if (bx + cardW > monRc.right - S(8.f)) bx = st->curPt.x - offset - cardW;
-      if (by + cardH > monRc.bottom - S(8.f)) by = st->curPt.y - offset - cardH;
-      bx = std::max<int>(monRc.left + S(4.f), std::min<int>(bx, monRc.right - cardW - S(4.f)));
-      by = std::max<int>(monRc.top + S(4.f), std::min<int>(by, monRc.bottom - cardH - S(4.f)));
+      int bx = cardRc.left, by = cardRc.top;
+      int cardW = cardRc.right - cardRc.left;
+      int cardH = cardRc.bottom - cardRc.top;
 
       // Card container
-      HBRUSH cardBg = CreateSolidBrush(RGB(28, 28, 28));
-      HPEN cardPen = CreatePen(PS_SOLID, S(1.f), RGB(96, 96, 96));
-      HGDIOBJ ob = SelectObject(drawDC, cardBg);
-      HGDIOBJ op = SelectObject(drawDC, cardPen);
+      HGDIOBJ ob = SelectObject(drawDC, st->cardBg);
+      HGDIOBJ op = SelectObject(drawDC, st->cardPen);
       int rad = S(8.f);
       RoundRect(drawDC, bx, by, bx + cardW, by + cardH, rad, rad);
       SelectObject(drawDC, ob);
       SelectObject(drawDC, op);
-      DeleteObject(cardBg);
-      DeleteObject(cardPen);
 
-      // 11x11 pixel magnifier
+      // 11x11 pixel magnifier using stock DC_BRUSH (zero GDI allocs per frame)
       int gx0 = bx + pad;
       int gy0 = by + pad;
+      HBRUSH dcBrush = (HBRUSH)GetStockObject(DC_BRUSH);
       for (int gy = 0; gy < kGrid; ++gy) {
         int sy = st->curPt.y + (gy - kHalf);
         for (int gx = 0; gx < kGrid; ++gx) {
@@ -1033,16 +1197,14 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
           COLORREF c = (sx >= 0 && sx < st->vw && sy >= 0 && sy < st->vh)
                            ? st->pixelAt(sx, sy)
                            : RGB(20, 20, 20);
-          HBRUSH pb = CreateSolidBrush(c);
+          SetDCBrushColor(drawDC, c);
           RECT pr{gx0 + gx * cell, gy0 + gy * cell, gx0 + (gx + 1) * cell, gy0 + (gy + 1) * cell};
-          FillRect(drawDC, &pr, pb);
-          DeleteObject(pb);
+          FillRect(drawDC, &pr, dcBrush);
         }
       }
 
       // Subtle grid lines
-      HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(60, 60, 60));
-      HGDIOBJ ogp = SelectObject(drawDC, gridPen);
+      HGDIOBJ ogp = SelectObject(drawDC, st->gridPen);
       for (int i = 0; i <= kGrid; ++i) {
         MoveToEx(drawDC, gx0 + i * cell, gy0, nullptr);
         LineTo(drawDC, gx0 + i * cell, gy0 + gridPx);
@@ -1050,29 +1212,21 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         LineTo(drawDC, gx0 + gridPx, gy0 + i * cell);
       }
       SelectObject(drawDC, ogp);
-      DeleteObject(gridPen);
 
       // Center pixel highlight (outer dark + inner white)
       RECT cRc{gx0 + kHalf * cell, gy0 + kHalf * cell, gx0 + (kHalf + 1) * cell + 1,
                gy0 + (kHalf + 1) * cell + 1};
-      HBRUSH blkBr = CreateSolidBrush(RGB(0, 0, 0));
-      HBRUSH whtBr = CreateSolidBrush(RGB(255, 255, 255));
-      FrameRect(drawDC, &cRc, blkBr);
+      FrameRect(drawDC, &cRc, st->blkBr);
       InflateRect(&cRc, -1, -1);
-      FrameRect(drawDC, &cRc, whtBr);
-      DeleteObject(blkBr);
-      DeleteObject(whtBr);
+      FrameRect(drawDC, &cRc, st->whtBr);
 
       // Bottom info bar: swatch with border + HEX & RGB
       int iy = gy0 + gridPx + pad;
       int swSz = S(26.f);
       RECT swRc{gx0, iy + (infoH - swSz) / 2, gx0 + swSz, iy + (infoH - swSz) / 2 + swSz};
-      HBRUSH swBr = CreateSolidBrush(st->color);
-      FillRect(drawDC, &swRc, swBr);
-      DeleteObject(swBr);
-      HBRUSH swBorder = CreateSolidBrush(RGB(140, 140, 140));
-      FrameRect(drawDC, &swRc, swBorder);
-      DeleteObject(swBorder);
+      SetDCBrushColor(drawDC, st->color);
+      FillRect(drawDC, &swRc, dcBrush);
+      FrameRect(drawDC, &swRc, st->swBorder);
 
       int r = GetRValue(st->color), g = GetGValue(st->color), b = GetBValue(st->color);
       char hexBuf[16], rgbBuf[32];
@@ -1083,28 +1237,25 @@ inline LRESULT CALLBACK eyedropperProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
       int txX = swRc.right + S(8.f);
       int txR = bx + cardW - pad;
 
-      HFONT fHex = CreateFontW(-S(13.f), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                               CLEARTYPE_QUALITY, 0, L"Consolas");
-      HGDIOBJ of = SelectObject(drawDC, fHex);
+      HGDIOBJ of = SelectObject(drawDC, st->fHex);
       SetTextColor(drawDC, RGB(248, 248, 248));
       RECT hexRc{txX, iy, txR, iy + S(18.f)};
       std::wstring whex = toWide(hexBuf);
       DrawTextW(drawDC, whex.c_str(), -1, &hexRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-      SelectObject(drawDC, of);
-      DeleteObject(fHex);
 
-      HFONT fRgb = CreateFontW(-S(10.5f), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                               CLEARTYPE_QUALITY, 0, L"Consolas");
-      of = SelectObject(drawDC, fRgb);
+      SelectObject(drawDC, st->fRgb);
       SetTextColor(drawDC, RGB(180, 180, 180));
       RECT rgbRc{txX, iy + S(17.f), txR, iy + infoH};
       std::wstring wrgb = toWide(rgbBuf);
       DrawTextW(drawDC, wrgb.c_str(), -1, &rgbRc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
       SelectObject(drawDC, of);
-      DeleteObject(fRgb);
+
+      st->prevCardRc = cardRc;
+      InflateRect(&st->prevCardRc, 4, 4);
+      st->hasPrevCard = true;
 
       if (st->bufDC) {
-        BitBlt(dc, 0, 0, st->vw, st->vh, st->bufDC, 0, 0, SRCCOPY);
+        BitBlt(dc, dirty.left, dirty.top, dw, dh, st->bufDC, dirty.left, dirty.top, SRCCOPY);
       }
       EndPaint(hwnd, &ps);
       return 0;
@@ -1205,6 +1356,7 @@ inline PickedColor pickScreenColor() {
   COLORREF finalColor = st.color;
   SetWindowLongPtrW(ov, GWLP_USERDATA, 0);
   DestroyWindow(ov);
+  st.releaseGdiCache();
   if (st.bufDC) {
     if (st.bufOld) SelectObject(st.bufDC, st.bufOld);
     DeleteDC(st.bufDC);

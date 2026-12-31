@@ -42,7 +42,7 @@ data/plugins/
 | `icon` | `string` | 是 | 必须在第 6 节内置 Fluent 图标白名单中 |
 | `category` | `string` | 否 | 分组标签，如 `"全局"`、`"文件"`、`"文本"`、`"开发"` |
 | `apps` | `string[]` | 是 | 生效的进程名列表。`["*"]` 表示全局显示；`["explorer.exe"]` 表示仅在资源管理器显示（不区分大小写） |
-| `require` | `string[]` | 否 | 触发前置条件，可选值：`"selection"`、`"clipboard"`、`"files"`、`"folders"`、`"explorer_dir"`。不满足时按钮置灰或提示 |
+| `require` | `string[]` | 否 | 触发前置条件，可选值：`"clipboard"`、`"files"`、`"folders"`、`"explorer_dir"`（`"selection"` 暂未自动采集，请勿使用）。不满足时按钮置灰并提示原因 |
 | `mode` | `string` | 是 | 交互模式，仅允许 `"action"`、`"form"`、`"view"` 三种 |
 | `inputs` | `object[]` | `form` 时必填 | 声明式表单项列表（最多 5 项），由本体自动渲染为 Win11 风格表单 |
 | `permissions` | `string[]` | 否 | 所需能力权限声明：`clipboard`、`fs`、`trash`、`reveal`、`explorer`、`color`、`exec`、`http`、`keys`、`url` |
@@ -93,7 +93,7 @@ export async function run({ context, inputs, api }) {
 | `windowTitle` | `string` | 唤起前活动窗口标题 |
 | `explorerDir` | `string \| null` | 若活动窗口为资源管理器，当前激活标签页所在的目录路径 |
 | `files` | `string[]` | 资源管理器中当前选中的文件/文件夹完整路径数组 |
-| `selection` | `string` | 唤起前选中的文本（若无则为空字符串） |
+| `selection` | `string` | 预留字段（当前版本暂未自动采集，默认为空字符串；请勿在 `require` 中依赖它） |
 | `clipboard` | `string` | 当前剪贴板纯文本内容 |
 
 ### 5.2 `api` 宿主能力 SDK
@@ -102,6 +102,7 @@ export async function run({ context, inputs, api }) {
 
 * `api.clipboard.readText()` / `api.clipboard.writeText(text)`（权限：`clipboard`）
 * `api.fs.listDir(dirPath)` -> `Promise<Array<{ name, path, isDir, size }>>`（权限：`fs`）
+* `api.fs.stat(path)` -> `Promise<{ exists, isDir, size }>`（权限：`fs`）
 * `api.fs.move(srcPath, destPath)` / `api.fs.mkdir(dirPath)` / `api.fs.exists(path)`（权限：`fs`）
 * `api.fs.readText(path)` / `api.fs.writeText(path, content)`（权限：`fs`）
 * `api.trash(path)` -> 将文件或文件夹安全移入回收站（权限：`trash`）
@@ -109,7 +110,7 @@ export async function run({ context, inputs, api }) {
 * `api.explorer.select(fileNames)` -> 在当前活动资源管理器标签页中批量选中指定文件名（权限：`explorer`）
 * `api.pickColor()` -> 启动屏幕吸管取色，返回 `{ hex, rgb, hsl } | null`（权限：`color`）
 * `api.exec(command, args, options?)` -> 静默无黑框执行外部命令，返回 `{ code, stdout, stderr }`（权限：`exec`）
-* `api.openUrl(url)` -> 使用系统默认浏览器打开链接（权限：`url`）
+* `api.openUrl(url)` -> 使用系统默认浏览器打开 `http://` 或 `https://` 链接（权限：`url`）
 * `api.sendKeys(shortcut)` / `api.pasteText(text)` -> 向原窗口发送快捷键或粘贴文本（权限：`keys`）
 * `api.http.fetch(url, options?)` -> 发起网络请求，返回 `Promise<{ ok, status, text(), json() }>`（权限：`http`）
 

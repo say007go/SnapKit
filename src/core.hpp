@@ -285,7 +285,8 @@ struct Json {
       }
       return false;
     }
-    bool parseVal(Json &out) {
+    bool parseVal(Json &out, int depth = 0) {
+      if (depth > 128) return false;
       ws();
       if (p >= end) return false;
       char c = *p;
@@ -306,7 +307,7 @@ struct Json {
           if (p >= end || *p != ':') return false;
           ++p;
           Json val;
-          if (!parseVal(val)) return false;
+          if (!parseVal(val, depth + 1)) return false;
           out.set(key, std::move(val));
           ws();
           if (p < end && *p == ',') { ++p; continue; }
@@ -322,7 +323,7 @@ struct Json {
         if (p < end && *p == ']') { ++p; return true; }
         while (p < end) {
           Json val;
-          if (!parseVal(val)) return false;
+          if (!parseVal(val, depth + 1)) return false;
           out.arr.push_back(std::move(val));
           ws();
           if (p < end && *p == ',') { ++p; continue; }
@@ -490,6 +491,8 @@ struct SnapContext {
   std::string explorerDir;
   bool hasExplorerDir = false;
   std::vector<std::string> files;
+  bool folderChecked = false;
+  bool hasSelectedFolder = false;
   std::string selection;
   std::string clipboard;
 };
@@ -628,21 +631,60 @@ inline std::vector<Plugin> loadAllPlugins(const std::wstring &pluginsDir, const 
         continue;
       }
 
+      static const std::set<std::string> kAllowedReqs = {
+          "selection", "clipboard", "files", "folders", "explorer_dir"};
+      static const std::set<std::string> kAllowedPerms = {
+          "clipboard", "fs", "trash", "reveal", "explorer", "color", "exec", "http", "keys", "url"};
+      static const std::set<std::string> kAllowedInputTypes = {
+          "text", "textarea", "number", "select", "toggle", "path"};
+
+      bool badMeta = false;
       if (auto *req = j.find("require"); req && req->type == Json::Array) {
-        for (auto &r : req->arr)
-          if (r.type == Json::String) t.manifest.require.push_back(r.str);
+        for (auto &r : req->arr) {
+          if (r.type != Json::String || !kAllowedReqs.count(r.str)) {
+            errors.push_back("[" + folder + "] require 包含不支持的值: " + (r.type == Json::String ? r.str : "<非字符串>"));
+            badMeta = true;
+            break;
+          }
+          t.manifest.require.push_back(r.str);
+        }
       }
+      if (badMeta) continue;
+
       if (auto *perms = j.find("permissions"); perms && perms->type == Json::Array) {
-        for (auto &p : perms->arr)
-          if (p.type == Json::String) t.manifest.permissions.insert(p.str);
+        for (auto &p : perms->arr) {
+          if (p.type != Json::String || !kAllowedPerms.count(p.str)) {
+            errors.push_back("[" + folder + "] permissions 包含不支持的权限: " + (p.type == Json::String ? p.str : "<非字符串>"));
+            badMeta = true;
+            break;
+          }
+          t.manifest.permissions.insert(p.str);
+        }
       }
+      if (badMeta) continue;
+
+      std::set<std::string> seenInputKeys;
       if (auto *inps = j.find("inputs"); inps && inps->type == Json::Array) {
         for (auto &f : inps->arr) {
-          if (f.type != Json::Object) continue;
+          if (f.type != Json::Object) {
+            errors.push_back("[" + folder + "] inputs 项必须为对象");
+            badMeta = true;
+            break;
+          }
           InputField fld;
-          fld.key = f.getStr("key");
-          fld.label = f.getStr("label");
+          fld.key = trim(f.getStr("key"));
+          fld.label = trim(f.getStr("label"));
           fld.type = f.getStr("type", "text");
+          if (fld.key.empty() || !seenInputKeys.insert(fld.key).second) {
+            errors.push_back("[" + folder + "] inputs 存在空 key 或重复 key: " + fld.key);
+            badMeta = true;
+            break;
+          }
+          if (!kAllowedInputTypes.count(fld.type)) {
+            errors.push_back("[" + folder + "] inputs 包含不支持的控件类型: " + fld.type);
+            badMeta = true;
+            break;
+          }
           fld.placeholder = f.getStr("placeholder");
           fld.required = f.getBool("required", false);
           if (auto *mn = f.find("min"); mn && mn->type == Json::Number) {
@@ -665,9 +707,15 @@ inline std::vector<Plugin> loadAllPlugins(const std::wstring &pluginsDir, const 
                 fld.options.push_back({o.getStr("value"), o.getStr("label")});
             }
           }
+          if (fld.type == "select" && fld.options.empty()) {
+            errors.push_back("[" + folder + "] select 字段缺少有效 options: " + fld.key);
+            badMeta = true;
+            break;
+          }
           t.manifest.inputs.push_back(std::move(fld));
         }
       }
+      if (badMeta) continue;
       if (t.manifest.mode == "form" && (t.manifest.inputs.empty() || t.manifest.inputs.size() > 5)) {
         errors.push_back("[" + folder + "] form 模式必须提供 1~5 个 inputs 字段");
         continue;
@@ -715,12 +763,14 @@ inline std::pair<bool, std::string> checkRequirements(const Plugin &t, const Sna
     if (r == "clipboard" && ctx.clipboard.empty()) return {false, "剪贴板为空"};
     if (r == "files" && ctx.files.empty()) return {false, "需在资源管理器中选中文件"};
     if (r == "folders") {
-      bool hasFolder = false;
-      for (const auto &p : ctx.files) {
-        DWORD attr = GetFileAttributesW(toWide(p).c_str());
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-          hasFolder = true;
-          break;
+      bool hasFolder = ctx.folderChecked ? ctx.hasSelectedFolder : false;
+      if (!ctx.folderChecked) {
+        for (const auto &p : ctx.files) {
+          DWORD attr = GetFileAttributesW(toWide(p).c_str());
+          if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            hasFolder = true;
+            break;
+          }
         }
       }
       if (!hasFolder) return {false, "需在资源管理器中选中文件夹"};

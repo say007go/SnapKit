@@ -15,10 +15,10 @@ using namespace sk;
 
 constexpr UINT WM_APP_TRAY = WM_APP + 1;
 constexpr UINT WM_APP_TRIGGER = WM_APP + 2;
+constexpr UINT WM_APP_HOOK_SYNC = WM_APP + 3;
 
 constexpr UINT_PTR TIMER_TOAST = 9001;
 constexpr UINT_PTR TIMER_BLUR_HIDE = 9002;
-constexpr UINT_PTR TIMER_MOUSE_LONGPRESS = 9003;
 constexpr UINT_PTR TIMER_HOTKEY_SINGLE_COMMIT = 9004;
 constexpr UINT_PTR TIMER_TOOLTIP = 9005;
 constexpr UINT_PTR TIMER_GROUP_SCROLL = 9006;
@@ -27,6 +27,7 @@ constexpr UINT ID_TRAY_OPEN = 1001;
 constexpr UINT ID_TRAY_TOOLS = 1002;
 constexpr UINT ID_TRAY_RELOAD = 1003;
 constexpr UINT ID_TRAY_EXIT = 1004;
+constexpr UINT ID_TRAY_DATA = 1005;
 
 // ============================================================================
 // Parsed Hotkey Specification (Combo, Single-Tap OR Double-Tap Modifier)
@@ -163,6 +164,40 @@ ParsedHotkey parseHotkeyString(const std::string &spec) {
   return ph;
 }
 
+uint64_t packParsedHotkey(const ParsedHotkey &ph) {
+  uint64_t v = (uint64_t)(ph.mainVk & 0xFFFFu);
+  if (ph.valid) v |= (1ULL << 16);
+  if (ph.isSingleTap) v |= (1ULL << 17);
+  if (ph.isDoubleTap) v |= (1ULL << 18);
+  v |= (uint64_t)(ph.tapMod & 7) << 19;
+  if (ph.reqCtrl) v |= (1ULL << 22);
+  if (ph.reqAlt) v |= (1ULL << 23);
+  if (ph.reqShift) v |= (1ULL << 24);
+  if (ph.reqWin) v |= (1ULL << 25);
+  return v;
+}
+
+ParsedHotkey unpackParsedHotkey(uint64_t v) {
+  ParsedHotkey ph;
+  ph.mainVk = (UINT)(v & 0xFFFFu);
+  ph.valid = (v & (1ULL << 16)) != 0;
+  ph.isSingleTap = (v & (1ULL << 17)) != 0;
+  ph.isDoubleTap = (v & (1ULL << 18)) != 0;
+  ph.tapMod = (int)((v >> 19) & 7);
+  ph.reqCtrl = (v & (1ULL << 22)) != 0;
+  ph.reqAlt = (v & (1ULL << 23)) != 0;
+  ph.reqShift = (v & (1ULL << 24)) != 0;
+  ph.reqWin = (v & (1ULL << 25)) != 0;
+  return ph;
+}
+
+int mouseTriggerKindFromStr(const std::string &s) {
+  if (s == "MButton") return 1;
+  if (s == "XButton1") return 2;
+  if (s == "XButton2") return 3;
+  return 0;
+}
+
 // ============================================================================
 // Global App State
 // ============================================================================
@@ -177,8 +212,19 @@ struct AppState {
   ParsedHotkey parsedHotkey;
   ui::PanelUI ui;
 
+  // Dedicated hook thread & lock-free config snapshot
+  HANDLE hookThread = nullptr;
+  DWORD hookTid = 0;
+  HANDLE hookReadyEvent = nullptr;
+  std::atomic<uint64_t> packedHotkey{0};
+  std::atomic<bool> hookIgnoreFullscreen{true};
+  std::atomic<int> hookMouseTrigger{0};
+  std::atomic<bool> hookMouseLongPress{true};
+
+  // Hook-thread-only state (only accessed on hookThread)
   HHOOK kbHook = nullptr;
   HHOOK mouseHook = nullptr;
+  UINT_PTR mouseLongTimerId = 0;
 
   // Single/double-tap modifier tracking in WH_KEYBOARD_LL
   int dtDownMod = 0;
@@ -190,16 +236,16 @@ struct AppState {
   // Combo hotkey repeat suppression
   UINT comboHeldVk = 0;
 
-  // Hotkey recording modifier tracking
+  // Hotkey recording modifier tracking (UI thread only)
   int recModDown = 0;
   bool recModDirty = false;
 
-  // Mouse trigger tracking (strict DOWN/UP pairing in WH_MOUSE_LL)
+  // Mouse trigger tracking (strict DOWN/UP pairing in WH_MOUSE_LL, hook thread only)
   bool mouseBtnDown = false;
   bool mouseLongConsumed = false;
   bool mouseForwardedDown = false;
   bool mouseSwallowUp = false;
-  std::string mouseActiveTrigger;
+  int mouseActiveTrigger = 0;
   POINT mouseDownPt{};
   bool trackingMouseLeave = false;
   // One page change per wheel burst, including precision touchpad inertia.
@@ -224,12 +270,13 @@ AppState *gApp = nullptr;
 void updateParsedHotkey() {
   if (!gApp) return;
   gApp->parsedHotkey = parseHotkeyString(gApp->config.hotkey);
-  gApp->dtDownMod = 0;
-  gApp->dtOtherKeyPressed = false;
-  gApp->dtDownTick = 0;
-  gApp->dtLastTapMod = 0;
-  gApp->dtLastTapTick = 0;
-  gApp->comboHeldVk = 0;
+  gApp->packedHotkey.store(packParsedHotkey(gApp->parsedHotkey));
+  gApp->hookIgnoreFullscreen.store(gApp->config.ignoreFullscreen);
+  gApp->hookMouseTrigger.store(mouseTriggerKindFromStr(gApp->config.mouseTrigger));
+  gApp->hookMouseLongPress.store(gApp->config.mouseLongPress);
+  if (gApp->hookTid != 0) {
+    PostThreadMessageW(gApp->hookTid, WM_APP_HOOK_SYNC, 0, 0);
+  }
 }
 
 void savePanelGeometry() {
@@ -267,8 +314,8 @@ void hidePanel() {
     gApp->ui.recordingHotkey = false;
     gApp->ui.recPendingMod.clear();
   }
-  // Release D2D render target + trim working set for ultra-low background RAM (~2-3 MB)
-  gApp->ui.renderer.releaseTarget();
+  // Release D2D render target + cached D2D bitmaps + trim working set (~2-3 MB)
+  gApp->ui.releaseRenderResources();
   sys::trimWorkingSet();
 }
 
@@ -326,15 +373,24 @@ void showPanel(bool fromTrigger) {
     }
   }
   gApp->ui.prevHwnd = prev;
-  gApp->ui.context = sys::captureForegroundContext(prev);
   gApp->tabWheel = {};
   gApp->ui.quick = gApp->config.defaultQuick;
+  if (gApp->config.defaultQuick) {
+    gApp->ui.context = {};
+    gApp->ui.contextCaptured = false;
+  } else {
+    gApp->ui.context = sys::captureForegroundContext(prev);
+    gApp->ui.contextCaptured = true;
+  }
   gApp->ui.setView(ui::ViewKind::Home);
 
-  // Determine target position & DPI-scaled size
+  // Determine target position & DPI-scaled size (use destination monitor DPI for "last")
   POINT cursorPt{};
   GetCursorPos(&cursorPt);
-  HMONITOR hm = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+  bool useLast = (gApp->config.popupPosition == "last" && gApp->config.hasPos &&
+                  gApp->config.panelX >= -30000 && gApp->config.panelY >= -30000);
+  POINT refPt = useLast ? POINT{gApp->config.panelX, gApp->config.panelY} : cursorPt;
+  HMONITOR hm = MonitorFromPoint(refPt, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(mi)};
   GetMonitorInfoW(hm, &mi);
 
@@ -346,8 +402,7 @@ void showPanel(bool fromTrigger) {
   if (gApp->config.popupPosition == "center") {
     x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - wPx) / 2;
     y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - hPx) / 2;
-  } else if (gApp->config.popupPosition == "last" && gApp->config.hasPos &&
-             gApp->config.panelX >= -30000 && gApp->config.panelY >= -30000) {
+  } else if (useLast) {
     POINT p = sys::clampToMonitorWorkArea(gApp->config.panelX, gApp->config.panelY, wPx, hPx);
     x = p.x;
     y = p.y;
@@ -365,81 +420,103 @@ void showPanel(bool fromTrigger) {
 }
 
 // ============================================================================
-// Low-Level Keyboard & Mouse Hooks
+// Low-Level Keyboard & Mouse Hooks (Dedicated Hook Thread)
 // ============================================================================
-LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
-  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey && !gApp->ui.blurPaused &&
-      gApp->parsedHotkey.valid) {
-    auto *kb = (KBDLLHOOKSTRUCT *)lp;
-    if (!(kb->flags & LLKHF_INJECTED)) {
-      bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
-      bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
-      UINT vk = kb->vkCode;
-      int mk = modKindFromVk(vk);
+bool shouldIgnoreFullscreenHook() {
+  if (!gApp || !gApp->hookIgnoreFullscreen.load()) return false;
+  HWND fg = GetForegroundWindow();
+  if (!fg || fg == gApp->hwnd) return false;
+  return sys::isFullscreenWindow(fg);
+}
 
-      if (gApp->parsedHotkey.isSingleTap) {
-        int targetMod = gApp->parsedHotkey.tapMod;
-        if (isDown) {
-          if (mk == targetMod) {
-            if (gApp->dtDownMod != targetMod) {
-              gApp->dtDownMod = targetMod;
-              gApp->dtOtherKeyPressed = false;
-              gApp->dtDownTick = GetTickCount64();
-            }
-          } else {
-            gApp->dtOtherKeyPressed = true;
-          }
-        } else if (isUp && mk == targetMod) {
-          if (gApp->dtDownMod == targetMod && !gApp->dtOtherKeyPressed &&
-              (GetTickCount64() - gApp->dtDownTick) <= 600) {
-            PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
-          }
-          gApp->dtDownMod = 0;
-          gApp->dtOtherKeyPressed = false;
-        }
-      } else if (gApp->parsedHotkey.isDoubleTap) {
-        int targetMod = gApp->parsedHotkey.tapMod;
-        if (isDown) {
-          if (mk == targetMod) {
-            if (gApp->dtDownMod != targetMod) {
-              gApp->dtDownMod = targetMod;
-              gApp->dtOtherKeyPressed = false;
-            }
-          } else {
-            gApp->dtOtherKeyPressed = true;
-            gApp->dtLastTapMod = 0;
-          }
-        } else if (isUp && mk == targetMod) {
-          if (gApp->dtDownMod == targetMod && !gApp->dtOtherKeyPressed) {
-            ULONGLONG now = GetTickCount64();
-            if (gApp->dtLastTapMod == targetMod && (now - gApp->dtLastTapTick) <= 400) {
-              gApp->dtLastTapMod = 0;
-              gApp->dtLastTapTick = 0;
-              PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+bool otherModifierHeld(int targetMod) {
+  if (targetMod != 1 && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) return true;
+  if (targetMod != 2 && (GetAsyncKeyState(VK_MENU) & 0x8000)) return true;
+  if (targetMod != 3 && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) return true;
+  if ((GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000)) return true;
+  return false;
+}
+
+LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
+  if (nCode == HC_ACTION && gApp && !gApp->ui.recordingHotkey.load() && !gApp->ui.blurPaused.load()) {
+    ParsedHotkey ph = unpackParsedHotkey(gApp->packedHotkey.load());
+    if (ph.valid) {
+      auto *kb = (KBDLLHOOKSTRUCT *)lp;
+      if (!(kb->flags & LLKHF_INJECTED)) {
+        bool isDown = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+        bool isUp = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+        UINT vk = kb->vkCode;
+        int mk = modKindFromVk(vk);
+
+        if (ph.isSingleTap) {
+          int targetMod = ph.tapMod;
+          if (isDown) {
+            if (mk == targetMod) {
+              if (gApp->dtDownMod != targetMod) {
+                gApp->dtDownMod = targetMod;
+                gApp->dtOtherKeyPressed = otherModifierHeld(targetMod);
+                gApp->dtDownTick = GetTickCount64();
+              }
             } else {
-              gApp->dtLastTapMod = targetMod;
-              gApp->dtLastTapTick = now;
+              gApp->dtOtherKeyPressed = true;
             }
+          } else if (isUp && mk == targetMod) {
+            if (gApp->dtDownMod == targetMod && !gApp->dtOtherKeyPressed &&
+                (GetTickCount64() - gApp->dtDownTick) <= 600 && !shouldIgnoreFullscreenHook()) {
+              PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+            }
+            gApp->dtDownMod = 0;
+            gApp->dtOtherKeyPressed = false;
           }
-          gApp->dtDownMod = 0;
-          gApp->dtOtherKeyPressed = false;
-        }
-      } else if (isUp && gApp->comboHeldVk != 0 && vk == gApp->comboHeldVk) {
-        gApp->comboHeldVk = 0;
-      } else if (isDown && vk == gApp->parsedHotkey.mainVk) {
-        if (gApp->comboHeldVk == vk) {
-          return 1; // Suppress auto-repeat while combo key is held
-        }
-        bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-        bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        bool win = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
-                   ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
-        if (ctrl == gApp->parsedHotkey.reqCtrl && alt == gApp->parsedHotkey.reqAlt &&
-            shift == gApp->parsedHotkey.reqShift && win == gApp->parsedHotkey.reqWin) {
-          gApp->comboHeldVk = vk;
-          PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
-          return 1; // Swallow matched combo
+        } else if (ph.isDoubleTap) {
+          int targetMod = ph.tapMod;
+          if (isDown) {
+            if (mk == targetMod) {
+              if (gApp->dtDownMod != targetMod) {
+                gApp->dtDownMod = targetMod;
+                gApp->dtOtherKeyPressed = otherModifierHeld(targetMod);
+                if (gApp->dtOtherKeyPressed) gApp->dtLastTapMod = 0;
+              }
+            } else {
+              gApp->dtOtherKeyPressed = true;
+              gApp->dtLastTapMod = 0;
+            }
+          } else if (isUp && mk == targetMod) {
+            if (gApp->dtDownMod == targetMod && !gApp->dtOtherKeyPressed) {
+              ULONGLONG now = GetTickCount64();
+              if (gApp->dtLastTapMod == targetMod && (now - gApp->dtLastTapTick) <= 400) {
+                gApp->dtLastTapMod = 0;
+                gApp->dtLastTapTick = 0;
+                if (!shouldIgnoreFullscreenHook()) {
+                  PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+                }
+              } else {
+                gApp->dtLastTapMod = targetMod;
+                gApp->dtLastTapTick = now;
+              }
+            }
+            gApp->dtDownMod = 0;
+            gApp->dtOtherKeyPressed = false;
+          }
+        } else if (isUp && gApp->comboHeldVk != 0 && vk == gApp->comboHeldVk) {
+          gApp->comboHeldVk = 0;
+        } else if (isDown && vk == ph.mainVk) {
+          if (gApp->comboHeldVk == vk) {
+            return 1; // Suppress auto-repeat while combo key is held
+          }
+          bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+          bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+          bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+          bool win = ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0) ||
+                     ((GetAsyncKeyState(VK_RWIN) & 0x8000) != 0);
+          if (ctrl == ph.reqCtrl && alt == ph.reqAlt && shift == ph.reqShift && win == ph.reqWin) {
+            if (shouldIgnoreFullscreenHook()) {
+              return CallNextHookEx(nullptr, nCode, wp, lp);
+            }
+            gApp->comboHeldVk = vk;
+            PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+            return 1; // Swallow matched combo
+          }
         }
       }
     }
@@ -447,18 +524,18 @@ LRESULT CALLBACK lowLevelKeyboardProc(int nCode, WPARAM wp, LPARAM lp) {
   return CallNextHookEx(nullptr, nCode, wp, lp);
 }
 
-void injectMouseTrigger(const std::string &trigger, bool sendDown, bool sendUp) {
+void injectMouseTrigger(int triggerKind, bool sendDown, bool sendUp) {
   INPUT in[2]{};
   UINT n = 0;
   DWORD downFlag = 0, upFlag = 0, xData = 0;
-  if (trigger == "MButton") {
+  if (triggerKind == 1) {
     downFlag = MOUSEEVENTF_MIDDLEDOWN;
     upFlag = MOUSEEVENTF_MIDDLEUP;
-  } else if (trigger == "XButton1") {
+  } else if (triggerKind == 2) {
     downFlag = MOUSEEVENTF_XDOWN;
     upFlag = MOUSEEVENTF_XUP;
     xData = XBUTTON1;
-  } else if (trigger == "XButton2") {
+  } else if (triggerKind == 3) {
     downFlag = MOUSEEVENTF_XDOWN;
     upFlag = MOUSEEVENTF_XUP;
     xData = XBUTTON2;
@@ -480,18 +557,18 @@ void injectMouseTrigger(const std::string &trigger, bool sendDown, bool sendUp) 
   if (n > 0) SendInput(n, in, sizeof(INPUT));
 }
 
-bool matchMouseEvent(const std::string &mt, WPARAM wp, const MSLLHOOKSTRUCT *ms,
+bool matchMouseEvent(int mt, WPARAM wp, const MSLLHOOKSTRUCT *ms,
                      bool &isDown, bool &isUp) {
   isDown = false;
   isUp = false;
-  if (mt == "MButton") {
+  if (mt == 1) {
     isDown = (wp == WM_MBUTTONDOWN);
     isUp = (wp == WM_MBUTTONUP);
-  } else if (mt == "XButton1") {
+  } else if (mt == 2) {
     WORD xb = HIWORD(ms->mouseData);
     isDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON1);
     isUp = (wp == WM_XBUTTONUP && xb == XBUTTON1);
-  } else if (mt == "XButton2") {
+  } else if (mt == 3) {
     WORD xb = HIWORD(ms->mouseData);
     isDown = (wp == WM_XBUTTONDOWN && xb == XBUTTON2);
     isUp = (wp == WM_XBUTTONUP && xb == XBUTTON2);
@@ -499,11 +576,34 @@ bool matchMouseEvent(const std::string &mt, WPARAM wp, const MSLLHOOKSTRUCT *ms,
   return isDown || isUp;
 }
 
+void cancelMouseLongTimer() {
+  if (gApp && gApp->mouseLongTimerId != 0) {
+    KillTimer(nullptr, gApp->mouseLongTimerId);
+    gApp->mouseLongTimerId = 0;
+  }
+}
+
+LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp);
+
+void syncMouseHookOnHookThread() {
+  if (!gApp) return;
+  ParsedHotkey ph = unpackParsedHotkey(gApp->packedHotkey.load());
+  int mt = gApp->hookMouseTrigger.load();
+  bool need = (mt != 0) || (ph.valid && (ph.isSingleTap || ph.isDoubleTap));
+  if (need && !gApp->mouseHook) {
+    gApp->mouseHook = SetWindowsHookExW(WH_MOUSE_LL, lowLevelMouseProc, gApp->hInst, 0);
+  } else if (!need && gApp->mouseHook && !gApp->mouseBtnDown && !gApp->mouseSwallowUp) {
+    cancelMouseLongTimer();
+    UnhookWindowsHookEx(gApp->mouseHook);
+    gApp->mouseHook = nullptr;
+  }
+}
+
 LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
   if (nCode == HC_ACTION && gApp) {
     auto *ms = (MSLLHOOKSTRUCT *)lp;
     if (!(ms->flags & LLMHF_INJECTED)) {
-      if (!gApp->ui.recordingHotkey && !gApp->ui.blurPaused && gApp->dtDownMod != 0 &&
+      if (!gApp->ui.recordingHotkey.load() && !gApp->ui.blurPaused.load() && gApp->dtDownMod != 0 &&
           (wp == WM_LBUTTONDOWN || wp == WM_RBUTTONDOWN || wp == WM_MBUTTONDOWN ||
            wp == WM_XBUTTONDOWN || wp == WM_MOUSEWHEEL || wp == WM_MOUSEHWHEEL)) {
         gApp->dtOtherKeyPressed = true;
@@ -512,8 +612,7 @@ LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
 
       // 1. Always finish any in-flight tracked button press so DOWN/UP stay strictly paired
       if (gApp->mouseBtnDown || gApp->mouseSwallowUp) {
-        const std::string &activeMt =
-            !gApp->mouseActiveTrigger.empty() ? gApp->mouseActiveTrigger : gApp->config.mouseTrigger;
+        int activeMt = gApp->mouseActiveTrigger ? gApp->mouseActiveTrigger : gApp->hookMouseTrigger.load();
 
         // If user starts dragging before long-press fires, forward DOWN immediately for native drag
         if (gApp->mouseBtnDown && !gApp->mouseLongConsumed && !gApp->mouseForwardedDown &&
@@ -521,7 +620,7 @@ LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
           int dx = ms->pt.x - gApp->mouseDownPt.x;
           int dy = ms->pt.y - gApp->mouseDownPt.y;
           if (dx * dx + dy * dy > 144) { // > 12px drag threshold
-            KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
+            cancelMouseLongTimer();
             gApp->mouseForwardedDown = true;
             injectMouseTrigger(activeMt, true, false);
           }
@@ -531,18 +630,20 @@ LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
         if (matchMouseEvent(activeMt, wp, ms, isDown, isUp) && isUp) {
           if (gApp->mouseSwallowUp) {
             gApp->mouseSwallowUp = false;
-            gApp->mouseActiveTrigger.clear();
+            gApp->mouseActiveTrigger = 0;
+            syncMouseHookOnHookThread();
             return 1; // Paired swallow with short-press DOWN
           }
           if (gApp->mouseBtnDown) {
             bool consumed = gApp->mouseLongConsumed;
             bool forwarded = gApp->mouseForwardedDown;
-            std::string trig = activeMt;
+            int trig = activeMt;
             gApp->mouseBtnDown = false;
             gApp->mouseLongConsumed = false;
             gApp->mouseForwardedDown = false;
-            gApp->mouseActiveTrigger.clear();
-            KillTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS);
+            gApp->mouseActiveTrigger = 0;
+            cancelMouseLongTimer();
+            syncMouseHookOnHookThread();
 
             if (forwarded) {
               // DOWN was already forwarded for dragging -> let physical UP pass through
@@ -559,24 +660,25 @@ LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
         }
       }
 
-      // 2. Start new mouse trigger only when not recording hotkey / not in modal blurPaused
-      if (!gApp->ui.recordingHotkey && !gApp->ui.blurPaused &&
-          gApp->config.mouseTrigger != "none") {
+      // 2. Start new mouse trigger only when not recording hotkey / not in modal blurPaused / not fullscreen
+      int mt = gApp->hookMouseTrigger.load();
+      if (!gApp->ui.recordingHotkey.load() && !gApp->ui.blurPaused.load() && mt != 0) {
         bool matchDown = false, matchUp = false;
-        matchMouseEvent(gApp->config.mouseTrigger, wp, ms, matchDown, matchUp);
-        if (matchDown) {
-          if (gApp->config.mouseLongPress) {
+        matchMouseEvent(mt, wp, ms, matchDown, matchUp);
+        if (matchDown && !shouldIgnoreFullscreenHook()) {
+          if (gApp->hookMouseLongPress.load()) {
             gApp->mouseBtnDown = true;
             gApp->mouseLongConsumed = false;
             gApp->mouseForwardedDown = false;
             gApp->mouseSwallowUp = false;
-            gApp->mouseActiveTrigger = gApp->config.mouseTrigger;
+            gApp->mouseActiveTrigger = mt;
             gApp->mouseDownPt = ms->pt;
-            SetTimer(gApp->hwnd, TIMER_MOUSE_LONGPRESS, 250, nullptr);
+            cancelMouseLongTimer();
+            gApp->mouseLongTimerId = SetTimer(nullptr, 0, 250, nullptr);
             return 1; // Swallow DOWN; either long-press consumes both or short-click replays pair
           } else {
             gApp->mouseSwallowUp = true;
-            gApp->mouseActiveTrigger = gApp->config.mouseTrigger;
+            gApp->mouseActiveTrigger = mt;
             PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
             return 1; // Swallow DOWN; matching UP will also be swallowed
           }
@@ -585,6 +687,44 @@ LRESULT CALLBACK lowLevelMouseProc(int nCode, WPARAM wp, LPARAM lp) {
     }
   }
   return CallNextHookEx(nullptr, nCode, wp, lp);
+}
+
+DWORD WINAPI hookThreadProc(LPVOID) {
+  MSG msg{};
+  PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+  if (gApp) {
+    gApp->kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, gApp->hInst, 0);
+    syncMouseHookOnHookThread();
+    if (gApp->hookReadyEvent) SetEvent(gApp->hookReadyEvent);
+  }
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (!gApp) break;
+    if (msg.message == WM_APP_HOOK_SYNC) {
+      gApp->dtDownMod = 0;
+      gApp->dtOtherKeyPressed = false;
+      gApp->dtDownTick = 0;
+      gApp->dtLastTapMod = 0;
+      gApp->dtLastTapTick = 0;
+      gApp->comboHeldVk = 0;
+      syncMouseHookOnHookThread();
+      continue;
+    }
+    if (msg.message == WM_TIMER && gApp->mouseLongTimerId != 0 && msg.wParam == gApp->mouseLongTimerId) {
+      cancelMouseLongTimer();
+      if (gApp->mouseBtnDown && !gApp->mouseForwardedDown) {
+        gApp->mouseLongConsumed = true;
+        PostMessageW(gApp->hwnd, WM_APP_TRIGGER, 1, 0);
+      }
+      continue;
+    }
+    DispatchMessageW(&msg);
+  }
+  cancelMouseLongTimer();
+  if (gApp) {
+    if (gApp->kbHook) { UnhookWindowsHookEx(gApp->kbHook); gApp->kbHook = nullptr; }
+    if (gApp->mouseHook) { UnhookWindowsHookEx(gApp->mouseHook); gApp->mouseHook = nullptr; }
+  }
+  return 0;
 }
 
 // ============================================================================
@@ -625,8 +765,9 @@ void showTrayMenu() {
   if (!gApp || !gApp->hwnd) return;
   HMENU m = CreatePopupMenu();
   AppendMenuW(m, MF_STRING, ID_TRAY_OPEN, L"打开 SnapKit");
+  AppendMenuW(m, MF_STRING, ID_TRAY_DATA, L"打开数据目录");
   AppendMenuW(m, MF_STRING, ID_TRAY_TOOLS, L"打开插件目录");
-  AppendMenuW(m, MF_STRING, ID_TRAY_RELOAD, L"刷新插件列表");
+  AppendMenuW(m, MF_STRING, ID_TRAY_RELOAD, L"刷新插件与快捷方式");
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, ID_TRAY_EXIT, L"退出");
 
@@ -642,11 +783,15 @@ void showTrayMenu() {
 
   if (cmd == ID_TRAY_OPEN) {
     showPanel(false);
+  } else if (cmd == ID_TRAY_DATA) {
+    gApp->ui.openDirectory(gApp->ui.baseDir + L"\\data");
   } else if (cmd == ID_TRAY_TOOLS) {
     ShellExecuteW(nullptr, L"open", L"explorer.exe",
                   (L"\"" + gApp->ui.pluginsDir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
   } else if (cmd == ID_TRAY_RELOAD) {
     gApp->ui.refreshPlugins();
+    gApp->ui.icons.clear();
+    gApp->ui.links.load(gApp->ui.baseDir);
   } else if (cmd == ID_TRAY_EXIT) {
     PostQuitMessage(0);
   }
@@ -664,6 +809,25 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_APP_TRIGGER:
       showPanel(wp != 0);
+      return 0;
+
+    case ui::WM_SK_PLUGIN_DONE: {
+      auto *payload = (ui::PanelUI::PluginDonePayload *)lp;
+      if (gApp && payload) gApp->ui.handlePluginResult(std::move(payload->res), payload->prevHwnd);
+      delete payload;
+      return 0;
+    }
+
+    case ui::WM_SK_PICK_COLOR: {
+      if (gApp && lp) {
+        *(sys::PickedColor *)lp = gApp->ui.runPickColorOnUi();
+      }
+      return 0;
+    }
+
+    case ui::WM_SK_HIDE_PANEL:
+      if (wp && IsWindow((HWND)wp)) SetForegroundWindow((HWND)wp);
+      hidePanel();
       return 0;
 
     case WM_APP_TRAY: {
@@ -702,12 +866,6 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (fg != hwnd && !IsChild(hwnd, fg) && !gApp->ui.pinned && !gApp->ui.blurPaused &&
             gApp->config.hideOnBlur) {
           hidePanel();
-        }
-      } else if (wp == TIMER_MOUSE_LONGPRESS) {
-        KillTimer(hwnd, TIMER_MOUSE_LONGPRESS);
-        if (gApp->mouseBtnDown && !gApp->mouseForwardedDown) {
-          gApp->mouseLongConsumed = true;
-          showPanel(true);
         }
       } else if (wp == TIMER_HOTKEY_SINGLE_COMMIT) {
         KillTimer(hwnd, TIMER_HOTKEY_SINGLE_COMMIT);
@@ -806,10 +964,29 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             std::abs(GET_Y_LPARAM(lp)-ui.pressPoint.y)>limit) ui.cancelPointer();
         return 0;
       }
+      if (ui.pressedId == "body_scrollbar") {
+        float scale = ui.getDpi() / 96.f;
+        float dipY = GET_Y_LPARAM(lp) / scale;
+        float bodyH = ui.lastBodyBottom - 38.f;
+        float maxScroll = std::max(0.f, ui.contentHeight - bodyH);
+        float trackH = std::max(1.f, bodyH - 8.f);
+        float thumbH = std::max(24.f, trackH * (bodyH / std::max(ui.contentHeight, bodyH)));
+        float movable = std::max(1.f, trackH - thumbH);
+        float next = ui.sbDragStartScroll + ((dipY - ui.sbDragStartY) / movable) * maxScroll;
+        next = std::clamp(next, 0.f, maxScroll);
+        if (std::fabs(next - ui.scrollY) > 0.1f) {
+          ui.scrollY = next;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+      }
       if (ui.linkId(ui.pressedId)>=0) {
         float limit=5*ui.getDpi()/96.f;
-        if (std::abs(GET_X_LPARAM(lp)-ui.pressPoint.x)>limit ||
-            std::abs(GET_Y_LPARAM(lp)-ui.pressPoint.y)>limit) ui.linkDragged=true;
+        if (!ui.linkDragged && (std::abs(GET_X_LPARAM(lp)-ui.pressPoint.x)>limit ||
+            std::abs(GET_Y_LPARAM(lp)-ui.pressPoint.y)>limit)) {
+          ui.linkDragged=true;
+          InvalidateRect(hwnd,nullptr,FALSE);
+        }
       }
       if (gApp->ui.groupId(gApp->ui.pressedId)>=0) {
         auto &panel=gApp->ui;
@@ -831,14 +1008,21 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       float dipY = GET_Y_LPARAM(lp) / scale;
       const auto *h = gApp->ui.hitTest(dipX, dipY);
       std::string nid = (h && !h->disabled) ? h->id : "";
-      std::string ntip = h ? h->tooltip : "";
-      int idx=gApp->ui.linkId(nid);
-      if (idx>=0 && idx<(int)gApp->ui.links.items.size())
-        ntip+="\n"+toUtf8(gApp->ui.links.resolve(gApp->ui.links.items[idx]));
       bool needPaint = false;
       if (nid != gApp->ui.hoverId) {
         gApp->ui.hoverId = nid;
         needPaint = true;
+      }
+      std::string ntip = h ? h->tooltip : "";
+      if (h && (!gApp->ui.hoverTip.empty() || !ntip.empty())) {
+        int idx = gApp->ui.linkId(nid);
+        if (idx >= 0 && idx < (int)gApp->ui.links.items.size()) {
+          if (!needPaint && gApp->ui.hoverTip.rfind(ntip + "\n", 0) == 0) {
+            ntip = gApp->ui.hoverTip;
+          } else {
+            ntip += "\n" + toUtf8(gApp->ui.links.resolve(gApp->ui.links.items[idx]));
+          }
+        }
       }
       if (ntip != gApp->ui.hoverTip) {
         gApp->ui.hoverTip = ntip;
@@ -935,8 +1119,30 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       float dipX = GET_X_LPARAM(lp) / scale;
       float dipY = GET_Y_LPARAM(lp) / scale;
       const auto *h = gApp->ui.hitTest(dipX, dipY);
-      gApp->ui.pressedId = (h && !h->disabled) ? h->id : "";
+      gApp->ui.pressedId = h ? h->id : "";
+      if (h && h->disabled) {
+        // Still allow click on disabled plugin to show reason toast on release
+        SetCapture(hwnd);
+        return 0;
+      }
       if (!gApp->ui.pressedId.empty()) SetCapture(hwnd);
+      if (gApp->ui.pressedId == "body_scrollbar") {
+        float bodyH = gApp->ui.lastBodyBottom - 38.f;
+        float maxScroll = std::max(0.f, gApp->ui.contentHeight - bodyH);
+        float trackTop = 42.f;
+        float trackH = std::max(1.f, bodyH - 8.f);
+        float thumbH = std::max(24.f, trackH * (bodyH / std::max(gApp->ui.contentHeight, bodyH)));
+        float movable = std::max(1.f, trackH - thumbH);
+        float curThumbTop = trackTop + (maxScroll > 0.f ? (gApp->ui.scrollY / maxScroll) * movable : 0.f);
+        if (dipY < curThumbTop || dipY > curThumbTop + thumbH) {
+          float ratio = std::clamp((dipY - trackTop - thumbH * 0.5f) / movable, 0.f, 1.f);
+          gApp->ui.scrollY = ratio * maxScroll;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        gApp->ui.sbDragStartY = dipY;
+        gApp->ui.sbDragStartScroll = gApp->ui.scrollY;
+        return 0;
+      }
       if (gApp->ui.groupId(gApp->ui.pressedId)>=0) {
         gApp->ui.groupStart=gApp->ui.groupY=dipY;
         gApp->ui.draggingGroup=false;
@@ -963,11 +1169,15 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             gApp->ui.dropGroup(gApp->ui.groupId(pid),dipY);
           return 0;
         }
+        if (pid == "body_scrollbar") {
+          InvalidateRect(hwnd, nullptr, FALSE);
+          return 0;
+        }
         if (h && h->id!=pid && gApp->ui.shortcutsOpen()) {
           gApp->ui.moveLink(gApp->ui.linkId(pid),gApp->ui.linkId(h->id));
           return 0;
         }
-        if (!linkDragged && h && !h->disabled && h->id == pid) {
+        if (!linkDragged && h && h->id == pid) {
           gApp->ui.handleClick(dipX, dipY);
         }
       }
@@ -1455,6 +1665,70 @@ int runSelfTests() {
     writeFileUtf8(logPath,log);
     return 1;
   }
+  // 9. Test Batch 1-3 hardening: JSON depth limit, openUrl scheme guard, fs.stat, packed hotkey, arrange safety
+  {
+    std::string deep(200, '[');
+    deep.append(200, ']');
+    Json dj;
+    if (Json::parse(deep, dj)) {
+      emit("[FAIL] Json::parse should reject >128 nesting depth");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+
+    Plugin urlTest;
+    urlTest.manifest.id = "url-guard-test";
+    urlTest.manifest.name = "URL Guard";
+    urlTest.manifest.permissions.insert("url");
+    urlTest.code = R"(
+      export async function run({ api }) {
+        await api.openUrl("cmd.exe");
+        return { ok: true, output: { type: "silent" } };
+      }
+    )";
+    SnapResult ures = js::executePlugin(urlTest, sc, {}, cb);
+    if (ures.ok) {
+      emit("[FAIL] api.openUrl must reject non-http(s) command");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+
+    Plugin statTest;
+    statTest.manifest.id = "stat-test";
+    statTest.manifest.name = "Stat Test";
+    statTest.manifest.permissions.insert("fs");
+    statTest.code = R"(
+      export async function run({ context, api }) {
+        const d = await api.fs.stat(context.explorerDir);
+        const m = await api.fs.stat(context.explorerDir + "\\__nonexistent_snapkit_test__");
+        return { ok: true, output: { type: "toast", message: `${d.exists}:${d.isDir}:${m.exists}` } };
+      }
+    )";
+    SnapResult sres = js::executePlugin(statTest, psc, {}, cb);
+    if (!sres.ok || sres.output.message != "true:true:false") {
+      emit("[FAIL] api.fs.stat failed: " + sres.message + " / " + sres.output.message);
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+
+    auto unpacked = unpackParsedHotkey(packParsedHotkey(h1));
+    if (!unpacked.valid || unpacked.reqAlt != h1.reqAlt || unpacked.mainVk != h1.mainVk) {
+      emit("[FAIL] packParsedHotkey round-trip failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+
+    ui::ShortcutStore safeStore;
+    std::vector<ui::Shortcut> oddList = {{"a", "", L"a.lnk", L"missing_group"}, {"b", "", L"b.lnk", L""}};
+    safeStore.arrange(oddList);
+    if (oddList.size() != 2 || !oddList[0].group.empty()) {
+      emit("[FAIL] ShortcutStore::arrange safety check failed");
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+    emit("[PASS] Hardening checks (JSON depth, openUrl sandbox, fs.stat, packed hotkey, arrange) verified");
+  }
+
   emit("[PASS] Shortcut paths, order, search, corrupt-file protection");
   emit("[ALL TESTS PASSED]");
   writeFileUtf8(logPath, log);
@@ -1632,8 +1906,60 @@ int runSmokeTest(HINSTANCE hInst) {
   auto indexOf=[&](const std::wstring &g) {
     return int(std::find(store.groups.begin(),store.groups.end(),g)-store.groups.begin())+1;
   };
-  auto menu=app.ui.makeLinkMenu(store.items[0].group);
-  auto sub=GetSubMenu(menu,3);
+  // Inspect shell requests without running an elevated process.
+  using Launch=ui::ShortcutStore::LaunchInfo;
+  auto menuFlags=[&](const ui::Shortcut &s,bool program){
+    HMENU m=app.ui.makeLinkMenu(s);
+    if (!m) return false;
+    bool admin=GetMenuState(m,app.ui.adminCommand,MF_BYCOMMAND)!=UINT(-1);
+    bool correct=admin==program && GetMenuState(m,3,MF_BYCOMMAND)==UINT(-1);
+    for (int n=0;n<GetMenuItemCount(m);++n) {
+      wchar_t caption[128]{};
+      GetMenuStringW(m,n,caption,128,MF_BYPOSITION);
+      if (!wcscmp(caption,L"重新定位")) correct=false;
+    }
+    DestroyMenu(m);
+    return correct;
+  };
+  auto launchTest=[&]() {
+    ui::Shortcut sample{"菜单测试","",L"菜单测试.lnk"};
+    auto path=store.disk(sample);
+    auto exe=baseDir+L"\\SnapKit.exe";
+    const wchar_t *args=L"--example \"测试 参数\"";
+    IShellLinkW *link=nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link)))) return false;
+    IPersistFile *pf=nullptr;
+    bool ok=SUCCEEDED(link->SetPath(exe.c_str())) && SUCCEEDED(link->SetArguments(args)) &&
+            SUCCEEDED(link->SetWorkingDirectory(scratch.c_str())) &&
+            SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&pf))) && SUCCEEDED(pf->Save(path.c_str(),TRUE));
+    if (pf) pf->Release();
+    link->Release();
+    if (!ok) return false;
+    auto info=Launch::read(path);
+    SHELLEXECUTEINFOW normal{sizeof(normal)},admin{sizeof(admin)};
+    info.prepare(normal,hwnd,path,false);
+    info.prepare(admin,hwnd,path,true);
+    ok=info.program && !info.missing && menuFlags(sample,true) && !normal.lpVerb &&
+       normal.lpFile==path && admin.lpVerb && !wcscmp(admin.lpVerb,L"runas") &&
+       admin.lpFile==exe && admin.lpParameters && !wcscmp(admin.lpParameters,args) &&
+       admin.lpDirectory==scratch && !Launch::absent(ERROR_CANCELLED) && !Launch::absent(ERROR_ACCESS_DENIED);
+    if (!store.deleteLocal(path.c_str()) || !ok) return false;
+    auto fakeDir=scratch+L"\\folder.exe";
+    if (!store.folder(fakeDir)) return false;
+    for (auto target:{fakeDir,store.file,app.ui.pluginsDir,scratch+L"\\missing.exe"}) {
+      if (!store.createLink(target,path)) return false;
+      info=Launch::read(path);
+      ok=!info.program && info.missing==(target==scratch+L"\\missing.exe") && menuFlags(sample,false);
+      if (!store.deleteLocal(path.c_str()) || !ok) return false;
+    }
+    RemoveDirectoryW(fakeDir.c_str());
+    return true;
+  };
+  if (!launchTest()) return 62;
+  auto menu=app.ui.makeLinkMenu(store.items[0]);
+  HMENU sub=nullptr;
+  for (int n=0;n<GetMenuItemCount(menu) && !sub;++n) sub=GetSubMenu(menu,n);
+
   UINT state=GetMenuState(sub,indexOf(store.items[0].group),MF_BYPOSITION);
   bool menuOK=sub && GetMenuItemCount(sub)==4 && (state&MF_CHECKED) && (state&MF_GRAYED) &&
       !(GetMenuState(sub,indexOf(L"空组"),MF_BYPOSITION)&MF_GRAYED);
@@ -1726,7 +2052,8 @@ int runSmokeTest(HINSTANCE hInst) {
   app.ui.scrollY=app.config.mouseTrigger=="none" ? 168.f : 212.f;
   app.ui.paint();
   if (buttonX("set_default")<0 || buttonX("set_data")<0) return 17;
-  app.ui.renderer.releaseTarget();
+  app.ui.releaseRenderResources();
+  app.ui.icons.clear();
   sys::trimWorkingSet();
   DestroyWindow(hwnd);
   gApp = nullptr;
@@ -1750,6 +2077,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
   }
   HANDLE hMutex = CreateMutexW(nullptr, TRUE, L"Local\\SnapKit_SingleInstance_v2");
   if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (HWND existing = FindWindowW(L"SnapKitPanelWindow", L"SnapKit")) {
+      PostMessageW(existing, WM_APP_TRIGGER, 0, 0);
+    }
     CloseHandle(hMutex);
     return 0;
   }
@@ -1833,8 +2163,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
   addTrayIcon();
 
-  app.kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, lowLevelKeyboardProc, hInst, 0);
-  app.mouseHook = SetWindowsHookExW(WH_MOUSE_LL, lowLevelMouseProc, hInst, 0);
+  app.hookReadyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  app.hookThread = CreateThread(nullptr, 0, hookThreadProc, nullptr, 0, &app.hookTid);
+  if (app.hookReadyEvent) {
+    WaitForSingleObject(app.hookReadyEvent, 1000);
+    CloseHandle(app.hookReadyEvent);
+    app.hookReadyEvent = nullptr;
+  }
 
   // Immediately trim working set on startup (starts hidden in tray at ~2-3 MB)
   sys::trimWorkingSet();
@@ -1858,6 +2193,21 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
         }
         continue;
       }
+      if (msg.wParam == VK_TAB && app.ui.edits.size() > 1) {
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        size_t curIdx = 0;
+        for (size_t i = 0; i < app.ui.edits.size(); ++i) {
+          if (app.ui.edits[i].hwnd == msg.hwnd) { curIdx = i; break; }
+        }
+        size_t nextIdx = shift ? (curIdx + app.ui.edits.size() - 1) % app.ui.edits.size()
+                               : (curIdx + 1) % app.ui.edits.size();
+        if (app.ui.edits[nextIdx].hwnd) {
+          ShowWindow(app.ui.edits[nextIdx].hwnd, SW_SHOW);
+          SetFocus(app.ui.edits[nextIdx].hwnd);
+          SendMessageW(app.ui.edits[nextIdx].hwnd, EM_SETSEL, 0, -1);
+        }
+        continue;
+      }
       if (msg.wParam == VK_ESCAPE) {
         SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, msg.lParam);
         continue;
@@ -1878,12 +2228,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     DispatchMessageW(&msg);
   }
 
-  if (app.kbHook) UnhookWindowsHookEx(app.kbHook);
-  if (app.mouseHook) UnhookWindowsHookEx(app.mouseHook);
+  if (app.ui.alive) app.ui.alive->store(false);
+  if (app.hookThread) {
+    if (app.hookTid) PostThreadMessageW(app.hookTid, WM_QUIT, 0, 0);
+    WaitForSingleObject(app.hookThread, 2000);
+    CloseHandle(app.hookThread);
+    app.hookThread = nullptr;
+  }
   removeTrayIcon();
   app.ui.clearEdits();
+  app.ui.icons.clear();
   app.ui.renderer.shutdown();
   if (app.ui.editFont) DeleteObject(app.ui.editFont);
+  if (app.ui.editMonoFont) DeleteObject(app.ui.editMonoFont);
   if (app.ui.editBgBrush) DeleteObject(app.ui.editBgBrush);
   gApp = nullptr;
   CoUninitialize();

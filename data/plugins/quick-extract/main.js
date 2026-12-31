@@ -26,14 +26,38 @@ function isArchive(p) {
 
 function hasSingleRootFolder(lines) {
   const roots = new Set();
+  let hasNested = false;
   for (const raw of lines) {
-    const line = raw.trim().replace(/\\/g, "/");
-    if (!line) continue;
-    const first = line.split("/")[0];
-    if (first) roots.add(first);
+    let line = raw.trim().replace(/\\/g, "/");
+    while (line.startsWith("./")) line = line.slice(2);
+    line = line.replace(/^\/+/, "");
+    if (!line || line === ".") continue;
+    const slash = line.indexOf("/");
+    const first = slash >= 0 ? line.slice(0, slash) : line;
+    if (!first || first === "." || first === "..") continue;
+    roots.add(first);
+    if (slash >= 0) hasNested = true;
     if (roots.size > 1) return false;
   }
-  return roots.size === 1 && lines.some((l) => l.includes("/") || l.includes("\\"));
+  return roots.size === 1 && hasNested;
+}
+
+function parse7zSltPaths(stdout) {
+  const lines = stdout.split(/\r?\n/);
+  const paths = [];
+  let inEntries = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!inEntries) {
+      if (line === "----------") inEntries = true;
+      continue;
+    }
+    if (line.startsWith("Path = ")) {
+      const p = line.slice(7).trim();
+      if (p) paths.push(p);
+    }
+  }
+  return paths;
 }
 
 async function extractWithTar(archivePath, parentDir, api) {
@@ -55,12 +79,18 @@ async function extractWithTar(archivePath, parentDir, api) {
 }
 
 async function extractWith7z(archivePath, parentDir, api) {
-  const listRes = await api.exec("7z.exe", ["l", "-ba", archivePath]);
+  const listRes = await api.exec("7z.exe", ["l", "-slt", archivePath]);
   if (listRes.code !== 0) return false;
 
-  const base = stripArchiveExt(basename(archivePath));
-  const targetDir = `${parentDir}\\${base}`;
-  await api.fs.mkdir(targetDir);
+  const entryPaths = parse7zSltPaths(listRes.stdout);
+  const direct = hasSingleRootFolder(entryPaths);
+
+  let targetDir = parentDir;
+  if (!direct) {
+    const base = stripArchiveExt(basename(archivePath));
+    targetDir = `${parentDir}\\${base}`;
+    await api.fs.mkdir(targetDir);
+  }
   const res = await api.exec("7z.exe", ["x", archivePath, `-o${targetDir}`, "-y"]);
   return res.code === 0;
 }

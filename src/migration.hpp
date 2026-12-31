@@ -28,7 +28,7 @@ inline bool prepareData(const std::wstring &base) {
       auto from=old+L"\\"+name, to=plugins+L"\\"+name;
       auto manifest=from+L"\\tool.json";
       if (!Store::exists(manifest)) manifest=from+L"\\plugin.json";
-      if (!Store::exists(manifest)) continue;
+      if (!Store::exists(manifest) || !Store::exists(from+L"\\main.js")) continue;
       if (Store::exists(to+L"\\plugin.json")) continue;
       if (!Store::folder(to) || (!Store::exists(to+L"\\main.js") &&
           !CopyFileW((from+L"\\main.js").c_str(),(to+L"\\main.js").c_str(),TRUE)) ||

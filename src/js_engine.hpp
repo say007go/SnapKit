@@ -13,6 +13,7 @@ struct RuntimeHostCallbacks {
   HWND prevHwnd = nullptr;
   std::function<void()> beforePickColor;
   std::function<void(bool)> afterPickColor;
+  std::function<sys::PickedColor()> pickColorOnUi;
   std::function<void()> hidePanel;
 };
 
@@ -157,6 +158,18 @@ inline JSValue api_fs_exists(JSContext *ctx, JSValueConst, int argc, JSValueCons
   return makeResolvedPromise(ctx, JS_NewBool(ctx, sys::fsExists(p)));
 }
 
+inline JSValue api_fs_stat(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
+  JSValue err;
+  if (!checkPerm(ctx, "fs", err)) return err;
+  std::string p = argc > 0 ? jsToString(ctx, argv[0]) : "";
+  sys::FileStat st = sys::fsStat(p);
+  JSValue o = JS_NewObject(ctx);
+  JS_SetPropertyStr(ctx, o, "exists", JS_NewBool(ctx, st.exists));
+  JS_SetPropertyStr(ctx, o, "isDir", JS_NewBool(ctx, st.isDir));
+  JS_SetPropertyStr(ctx, o, "size", JS_NewFloat64(ctx, (double)st.size));
+  return makeResolvedPromise(ctx, o);
+}
+
 inline JSValue api_fs_readText(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
   JSValue err;
   if (!checkPerm(ctx, "fs", err)) return err;
@@ -219,9 +232,14 @@ inline JSValue api_pickColor(JSContext *ctx, JSValueConst, int, JSValueConst *) 
   if (!checkPerm(ctx, "color", err)) return err;
   auto *env = (ExecEnv *)JS_GetContextOpaque(ctx);
   env->timeoutPaused = true;
-  if (env->cb.beforePickColor) env->cb.beforePickColor();
-  sys::PickedColor pc = sys::pickScreenColor();
-  if (env->cb.afterPickColor) env->cb.afterPickColor(pc.ok);
+  sys::PickedColor pc;
+  if (env->cb.pickColorOnUi) {
+    pc = env->cb.pickColorOnUi();
+  } else {
+    if (env->cb.beforePickColor) env->cb.beforePickColor();
+    pc = sys::pickScreenColor();
+    if (env->cb.afterPickColor) env->cb.afterPickColor(pc.ok);
+  }
   env->cpuDeadline = GetTickCount64() + 15000;
   env->timeoutPaused = false;
   if (!pc.ok) return makeResolvedPromise(ctx, JS_NULL);
@@ -271,7 +289,10 @@ inline JSValue api_exec(JSContext *ctx, JSValueConst, int argc, JSValueConst *ar
 inline JSValue api_openUrl(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
   JSValue err;
   if (!checkPerm(ctx, "url", err)) return err;
-  if (argc > 0) sys::openUrl(jsToString(ctx, argv[0]));
+  std::string url = argc > 0 ? jsToString(ctx, argv[0]) : "";
+  if (!sys::openUrl(url)) {
+    return makeRejectedPromise(ctx, "仅支持打开有效的 http:// 或 https:// 链接");
+  }
   return makeResolvedPromise(ctx, JS_UNDEFINED);
 }
 
@@ -370,6 +391,7 @@ inline JSValue buildApiObject(JSContext *ctx) {
   JS_SetPropertyStr(ctx, fs, "move", JS_NewCFunction(ctx, api_fs_move, "move", 2));
   JS_SetPropertyStr(ctx, fs, "mkdir", JS_NewCFunction(ctx, api_fs_mkdir, "mkdir", 1));
   JS_SetPropertyStr(ctx, fs, "exists", JS_NewCFunction(ctx, api_fs_exists, "exists", 1));
+  JS_SetPropertyStr(ctx, fs, "stat", JS_NewCFunction(ctx, api_fs_stat, "stat", 1));
   JS_SetPropertyStr(ctx, fs, "readText", JS_NewCFunction(ctx, api_fs_readText, "readText", 1));
   JS_SetPropertyStr(ctx, fs, "writeText", JS_NewCFunction(ctx, api_fs_writeText, "writeText", 2));
   JS_SetPropertyStr(ctx, api, "fs", fs);
@@ -413,7 +435,8 @@ inline JSValue buildContextObject(JSContext *ctx, const SnapContext &sc) {
 inline JSValue buildInputsObject(JSContext *ctx, const std::map<std::string, Json> &inputs) {
   JSValue o = JS_NewObject(ctx);
   for (auto &[k, v] : inputs) {
-    if (v.type == Json::Bool) JS_SetPropertyStr(ctx, o, k.c_str(), JS_NewBool(ctx, v.b));
+    if (v.type == Json::Null) JS_SetPropertyStr(ctx, o, k.c_str(), JS_NULL);
+    else if (v.type == Json::Bool) JS_SetPropertyStr(ctx, o, k.c_str(), JS_NewBool(ctx, v.b));
     else if (v.type == Json::Number) JS_SetPropertyStr(ctx, o, k.c_str(), JS_NewFloat64(ctx, v.num));
     else JS_SetPropertyStr(ctx, o, k.c_str(), JS_NewStringLen(ctx, v.str.data(), v.str.size()));
   }
