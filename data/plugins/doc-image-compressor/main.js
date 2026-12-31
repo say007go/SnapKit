@@ -126,8 +126,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 src_path, dst_path, ppi_str, png2jpg_str = sys.argv[1:5]
 target_ppi = max(72, min(300, int(ppi_str)))
 png_to_jpg = (png2jpg_str == "1")
-fallback_max_px = max(800, int(round(1240 * target_ppi / 150.0)))
-jpeg_quality = 82
+jpeg_quality = 85
 
 def norm_zip_path(base_part, rel_target):
     if not rel_target or "://" in rel_target or rel_target.startswith("#"):
@@ -137,11 +136,47 @@ def norm_zip_path(base_part, rel_target):
     d = posixpath.dirname(base_part)
     return posixpath.normpath(posixpath.join(d, rel_target)).lstrip("/")
 
+def local_tag(el):
+    return el.tag.split("}")[-1]
+
+def find_child(el, name):
+    for ch in el:
+        if local_tag(ch) == name:
+            return ch
+    return None
+
+def read_xfrm_ext(prop_el):
+    if prop_el is None:
+        return (0, 0), (0, 0)
+    xfrm = find_child(prop_el, "xfrm")
+    if xfrm is None:
+        return (0, 0), (0, 0)
+    ext = find_child(xfrm, "ext")
+    chext = find_child(xfrm, "chExt")
+    ex = (int(ext.attrib.get("cx", 0)), int(ext.attrib.get("cy", 0))) if ext is not None else (0, 0)
+    cex = (int(chext.attrib.get("cx", 0)), int(chext.attrib.get("cy", 0))) if chext is not None else (0, 0)
+    return ex, cex
+
 def collect_media_emu(zf):
-    is_ppt = any(n.startswith("ppt/") for n in zf.namelist())
+    names = zf.namelist()
+    is_ppt = any(n.startswith("ppt/") for n in names)
     prefix = "ppt/" if is_ppt else "word/"
+    slide_cx, slide_cy = (12192000, 6858000) if is_ppt else (0, 0)
+    if is_ppt and "ppt/presentation.xml" in names:
+        try:
+            pres = ET.fromstring(zf.read("ppt/presentation.xml"))
+            for el in pres.iter():
+                if local_tag(el) == "sldSz":
+                    scx = int(el.attrib.get("cx", 0))
+                    scy = int(el.attrib.get("cy", 0))
+                    if scx > 0 and scy > 0:
+                        slide_cx, slide_cy = scx, scy
+                    break
+        except Exception:
+            pass
+
     rel_maps = {}
-    for name in zf.namelist():
+    for name in names:
         if name.startswith(prefix) and name.endswith(".rels") and "/_rels/" in name:
             part_dir = name.split("/_rels/")[0]
             part_file = name.split("/_rels/")[1][:-5]
@@ -157,7 +192,7 @@ def collect_media_emu(zf):
                 mode = rel.attrib.get("TargetMode", "")
                 if rid and mode != "External":
                     np = norm_zip_path(owner, tgt)
-                    if np and "/media/" in np:
+                    if np and "/media/" in np.lower():
                         rmap[rid] = np
             rel_maps[owner] = rmap
 
@@ -173,51 +208,90 @@ def collect_media_emu(zf):
             if cx > old[0]: old[0] = cx
             if cy > old[1]: old[1] = cy
 
+    def extract_blips_and_crop(container):
+        rids = []
+        cl = cr = ct = cb = 0
+        for sub in container.iter():
+            st = local_tag(sub)
+            if st == "srcRect":
+                try:
+                    cl = int(sub.attrib.get("l", 0))
+                    cr = int(sub.attrib.get("r", 0))
+                    ct = int(sub.attrib.get("t", 0))
+                    cb = int(sub.attrib.get("b", 0))
+                except Exception:
+                    pass
+            elif st == "blip":
+                for k, v in sub.attrib.items():
+                    if k.endswith("}embed") or k == "embed":
+                        rids.append(v)
+        vis_x = max(0.05, min(1.0, (100000 - cl - cr) / 100000.0))
+        vis_y = max(0.05, min(1.0, (100000 - ct - cb) / 100000.0))
+        return rids, vis_x, vis_y
+
+    def walk(el, rmap, sx, sy):
+        tag = local_tag(el)
+        if tag in ("grpSp", "wgp"):
+            gprop = find_child(el, "grpSpPr")
+            (gx, gy), (cx, cy) = read_xfrm_ext(gprop)
+            nsx = sx * (gx / float(cx)) if (gx > 0 and cx > 0) else sx
+            nsy = sy * (gy / float(cy)) if (gy > 0 and cy > 0) else sy
+            for ch in el:
+                walk(ch, rmap, nsx, nsy)
+            return
+        if tag in ("pic", "sp"):
+            sp_pr = find_child(el, "spPr")
+            (ex, ey), _ = read_xfrm_ext(sp_pr)
+            if ex > 0 and ey > 0:
+                rids, vis_x, vis_y = extract_blips_and_crop(el)
+                if rids:
+                    eff_cx = int(round((ex * sx) / vis_x))
+                    eff_cy = int(round((ey * sy) / vis_y))
+                    for rid in rids:
+                        mp = rmap.get(rid)
+                        if mp:
+                            record(mp, eff_cx, eff_cy)
+                    return
+        if tag in ("inline", "anchor"):
+            ext = find_child(el, "extent")
+            ex = int(ext.attrib.get("cx", 0)) if ext is not None else 0
+            ey = int(ext.attrib.get("cy", 0)) if ext is not None else 0
+            if ex <= 0 or ey <= 0:
+                for sub in el.iter():
+                    if local_tag(sub) in ("extent", "ext") and "cx" in sub.attrib and "cy" in sub.attrib:
+                        try:
+                            ex = max(ex, int(sub.attrib["cx"]))
+                            ey = max(ey, int(sub.attrib["cy"]))
+                        except Exception:
+                            pass
+            if ex > 0 and ey > 0:
+                rids, vis_x, vis_y = extract_blips_and_crop(el)
+                eff_cx = int(round(ex / vis_x))
+                eff_cy = int(round(ey / vis_y))
+                for rid in rids:
+                    mp = rmap.get(rid)
+                    if mp:
+                        record(mp, eff_cx, eff_cy)
+                return
+        if tag == "bgPr" and slide_cx > 0 and slide_cy > 0:
+            rids, vis_x, vis_y = extract_blips_and_crop(el)
+            for rid in rids:
+                mp = rmap.get(rid)
+                if mp:
+                    record(mp, int(round(slide_cx / vis_x)), int(round(slide_cy / vis_y)))
+            return
+        for ch in el:
+            walk(ch, rmap, sx, sy)
+
     for owner, rmap in rel_maps.items():
-        if not rmap or owner not in zf.namelist():
+        if not rmap or owner not in names:
             continue
         try:
             root = ET.fromstring(zf.read(owner))
         except Exception:
             continue
-        # Walk drawing / pic subtrees
-        for elem in root.iter():
-            tag = elem.tag.split("}")[-1]
-            if tag in ("inline", "anchor", "pic"):
-                cx = cy = 0
-                crop_l = crop_r = crop_t = crop_b = 0
-                rids = []
-                for sub in elem.iter():
-                    st = sub.tag.split("}")[-1]
-                    if st in ("extent", "ext") and "cx" in sub.attrib and "cy" in sub.attrib:
-                        try:
-                            scx = int(sub.attrib["cx"])
-                            scy = int(sub.attrib["cy"])
-                            if scx > cx: cx = scx
-                            if scy > cy: cy = scy
-                        except Exception:
-                            pass
-                    elif st == "srcRect":
-                        try:
-                            crop_l = max(0, int(sub.attrib.get("l", 0)))
-                            crop_r = max(0, int(sub.attrib.get("r", 0)))
-                            crop_t = max(0, int(sub.attrib.get("t", 0)))
-                            crop_b = max(0, int(sub.attrib.get("b", 0)))
-                        except Exception:
-                            pass
-                    elif st == "blip":
-                        for k, v in sub.attrib.items():
-                            if k.endswith("}embed") or k == "embed":
-                                rids.append(v)
-                vis_x = max(0.05, min(1.0, (100000 - crop_l - crop_r) / 100000.0))
-                vis_y = max(0.05, min(1.0, (100000 - crop_t - crop_b) / 100000.0))
-                eff_cx = int(round(cx / vis_x)) if cx > 0 else 0
-                eff_cy = int(round(cy / vis_y)) if cy > 0 else 0
-                for rid in rids:
-                    mp = rmap.get(rid)
-                    if mp:
-                        record(mp, eff_cx, eff_cy)
-    return media_emu, is_ppt
+        walk(root, rmap, 1.0, 1.0)
+    return media_emu, is_ppt, max(slide_cx, slide_cy)
 
 def has_real_alpha(img):
     if img.mode == "P" and "transparency" in img.info:
@@ -240,13 +314,16 @@ def flatten_white(img):
         return img.convert("RGB")
     return img
 
-def calc_target_size(orig_w, orig_h, emu):
+def calc_target_size(orig_w, orig_h, emu, fallback_max_px):
     if emu and emu[0] > 0 and emu[1] > 0:
-        req_w = max(32, int(round(emu[0] / 914400.0 * target_ppi)))
-        req_h = max(32, int(round(emu[1] / 914400.0 * target_ppi)))
+        req_w = max(64, int(round(emu[0] / 914400.0 * target_ppi)))
+        req_h = max(64, int(round(emu[1] / 914400.0 * target_ppi)))
         if orig_w <= req_w * 1.05 and orig_h <= req_h * 1.05:
             return orig_w, orig_h, False
-        ratio = min(req_w / float(orig_w), req_h / float(orig_h), 1.0)
+        # Cover-fit: ensure BOTH axes meet at least target_ppi
+        ratio = min(max(req_w / float(orig_w), req_h / float(orig_h)), 1.0)
+        if ratio >= 0.95:
+            return orig_w, orig_h, False
         nw = max(1, int(round(orig_w * ratio)))
         nh = max(1, int(round(orig_h * ratio)))
         return nw, nh, (nw < orig_w or nh < orig_h)
@@ -270,7 +347,11 @@ with zipfile.ZipFile(src_path, "r") as zin:
         print("SNAPKIT_JSON:" + json.dumps({"ok": False, "message": "文档包含数字签名，已跳过以免破坏签名"}, ensure_ascii=False))
         sys.exit(0)
     existing_set = set(names)
-    media_emu, is_ppt = collect_media_emu(zin)
+    media_emu, is_ppt, slide_max_emu = collect_media_emu(zin)
+    if is_ppt and slide_max_emu > 0:
+        fallback_max_px = max(1240, int(round(slide_max_emu / 914400.0 * target_ppi)))
+    else:
+        fallback_max_px = max(960, int(round(1400 * target_ppi / 150.0)))
     media_prefix = "ppt/media/" if is_ppt else "word/media/"
     out_blobs = {}
 
@@ -298,7 +379,7 @@ with zipfile.ZipFile(src_path, "r") as zin:
             continue
 
         ow, oh = img.size
-        nw, nh, resized = calc_target_size(ow, oh, media_emu.get(name.lower()))
+        nw, nh, resized = calc_target_size(ow, oh, media_emu.get(name.lower()), fallback_max_px)
         work = img.resize((nw, nh), Image.Resampling.LANCZOS) if resized else img
 
         new_bytes = None
@@ -444,11 +525,11 @@ $srcPath = $cfg.srcPath
 $dstPath = $cfg.dstPath
 $targetPpi = [Math]::Max(72, [Math]::Min(300, [int]$cfg.ppi))
 $pngToJpg = [bool]$cfg.pngToJpg
-$fallbackMaxPx = [Math]::Max(800, [int][Math]::Round(1240.0 * $targetPpi / 150.0))
+$fallbackMaxPx = [Math]::Max(960, [int][Math]::Round(1400.0 * $targetPpi / 150.0))
 
 $jpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1
 $encParams = New-Object System.Drawing.Imaging.EncoderParameters(1)
-$encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]82)
+$encParams.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]85)
 
 function Norm-ZipPath([string]$owner, [string]$target) {
   if ([string]::IsNullOrEmpty($target) -or $target.Contains('://') -or $target.StartsWith('#')) { return $null }
@@ -521,8 +602,117 @@ try {
   }
   $prefix = if ($isPpt) { 'ppt/' } else { 'word/' }
   $mediaPrefix = if ($isPpt) { 'ppt/media/' } else { 'word/media/' }
+  $slideCx = if ($isPpt) { [long]12192000 } else { [long]0 }
+  $slideCy = if ($isPpt) { [long]6858000 } else { [long]0 }
+  if ($isPpt) {
+    $pEntry = $zin.GetEntry('ppt/presentation.xml')
+    if ($pEntry) {
+      try {
+        $psr = New-Object System.IO.StreamReader($pEntry.Open()); $pxml = [xml]$psr.ReadToEnd(); $psr.Dispose()
+        $szNode = $pxml.SelectSingleNode("//*[local-name()='sldSz']")
+        if ($szNode -and $szNode.Attributes['cx'] -and $szNode.Attributes['cy']) {
+          $slideCx = [long]$szNode.Attributes['cx'].Value
+          $slideCy = [long]$szNode.Attributes['cy'].Value
+        }
+      } catch {}
+    }
+    $fallbackMaxPx = [Math]::Max(1240, [int][Math]::Round([Math]::Max($slideCx, $slideCy) / 914400.0 * $targetPpi))
+  }
 
-  # Parse EMU display boxes
+  function Record-Emu([hashtable]$map, [string]$mp, [long]$cx, [long]$cy) {
+    if ([string]::IsNullOrEmpty($mp) -or $cx -le 0 -or $cy -le 0) { return }
+    $k = $mp.ToLowerInvariant()
+    if (-not $map.ContainsKey($k)) { $map[$k] = @($cx, $cy) }
+    else {
+      if ($cx -gt $map[$k][0]) { $map[$k][0] = $cx }
+      if ($cy -gt $map[$k][1]) { $map[$k][1] = $cy }
+    }
+  }
+
+  function Get-XfrmExt($propNode) {
+    $ex = [long]0; $ey = [long]0; $cex = [long]0; $cey = [long]0
+    if ($propNode) {
+      $xf = $propNode.SelectSingleNode("./*[local-name()='xfrm']")
+      if ($xf) {
+        $en = $xf.SelectSingleNode("./*[local-name()='ext']")
+        $cn = $xf.SelectSingleNode("./*[local-name()='chExt']")
+        if ($en -and $en.Attributes['cx'] -and $en.Attributes['cy']) { $ex = [long]$en.Attributes['cx'].Value; $ey = [long]$en.Attributes['cy'].Value }
+        if ($cn -and $cn.Attributes['cx'] -and $cn.Attributes['cy']) { $cex = [long]$cn.Attributes['cx'].Value; $cey = [long]$cn.Attributes['cy'].Value }
+      }
+    }
+    return @($ex, $ey, $cex, $cey)
+  }
+
+  function Extract-BlipsCrop($nd, [hashtable]$rmap) {
+    $rids = New-Object System.Collections.Generic.List[string]
+    $cl = 0; $cr = 0; $ct = 0; $cb = 0
+    foreach ($srNode in $nd.SelectNodes(".//*[local-name()='srcRect']")) {
+      if ($srNode.Attributes['l']) { $cl = [int]$srNode.Attributes['l'].Value }
+      if ($srNode.Attributes['r']) { $cr = [int]$srNode.Attributes['r'].Value }
+      if ($srNode.Attributes['t']) { $ct = [int]$srNode.Attributes['t'].Value }
+      if ($srNode.Attributes['b']) { $cb = [int]$srNode.Attributes['b'].Value }
+    }
+    foreach ($bl in $nd.SelectNodes(".//*[local-name()='blip']")) {
+      foreach ($at in $bl.Attributes) {
+        if ($at.LocalName -eq 'embed' -and $rmap.ContainsKey($at.Value)) { [void]$rids.Add($rmap[$at.Value]) }
+      }
+    }
+    $visX = [Math]::Max(0.05, [Math]::Min(1.0, (100000 - $cl - $cr) / 100000.0))
+    $visY = [Math]::Max(0.05, [Math]::Min(1.0, (100000 - $ct - $cb) / 100000.0))
+    return @($rids, $visX, $visY)
+  }
+
+  function Walk-XmlNode($el, [hashtable]$rmap, [hashtable]$mediaEmu, [double]$sx, [double]$sy, [long]$slideCx, [long]$slideCy) {
+    $tag = $el.LocalName
+    if ($tag -eq 'grpSp' -or $tag -eq 'wgp') {
+      $gp = $el.SelectSingleNode("./*[local-name()='grpSpPr']")
+      $xm = Get-XfrmExt $gp
+      $nsx = if ($xm[0] -gt 0 -and $xm[2] -gt 0) { $sx * ($xm[0] / [double]$xm[2]) } else { $sx }
+      $nsy = if ($xm[1] -gt 0 -and $xm[3] -gt 0) { $sy * ($xm[1] / [double]$xm[3]) } else { $sy }
+      foreach ($ch in $el.ChildNodes) {
+        if ($ch.NodeType -eq [System.Xml.XmlNodeType]::Element) { Walk-XmlNode $ch $rmap $mediaEmu $nsx $nsy $slideCx $slideCy }
+      }
+      return
+    }
+    if ($tag -eq 'pic' -or $tag -eq 'sp') {
+      $spPr = $el.SelectSingleNode("./*[local-name()='spPr']")
+      $xm = Get-XfrmExt $spPr
+      if ($xm[0] -gt 0 -and $xm[1] -gt 0) {
+        $bc = Extract-BlipsCrop $el $rmap
+        if ($bc[0].Count -gt 0) {
+          $effCx = [long][Math]::Round(($xm[0] * $sx) / $bc[1])
+          $effCy = [long][Math]::Round(($xm[1] * $sy) / $bc[2])
+          foreach ($mp in $bc[0]) { Record-Emu $mediaEmu $mp $effCx $effCy }
+          return
+        }
+      }
+    }
+    if ($tag -eq 'inline' -or $tag -eq 'anchor') {
+      $ex = [long]0; $ey = [long]0
+      foreach ($en in $el.SelectNodes(".//*[local-name()='extent' or local-name()='ext']")) {
+        if ($en.Attributes['cx'] -and $en.Attributes['cy']) {
+          $scx = [long]$en.Attributes['cx'].Value; $scy = [long]$en.Attributes['cy'].Value
+          if ($scx -gt $ex) { $ex = $scx }
+          if ($scy -gt $ey) { $ey = $scy }
+        }
+      }
+      if ($ex -gt 0 -and $ey -gt 0) {
+        $bc = Extract-BlipsCrop $el $rmap
+        foreach ($mp in $bc[0]) { Record-Emu $mediaEmu $mp ([long][Math]::Round($ex / $bc[1])) ([long][Math]::Round($ey / $bc[2])) }
+        return
+      }
+    }
+    if ($tag -eq 'bgPr' -and $slideCx -gt 0 -and $slideCy -gt 0) {
+      $bc = Extract-BlipsCrop $el $rmap
+      foreach ($mp in $bc[0]) { Record-Emu $mediaEmu $mp ([long][Math]::Round($slideCx / $bc[1])) ([long][Math]::Round($slideCy / $bc[2])) }
+      return
+    }
+    foreach ($ch in $el.ChildNodes) {
+      if ($ch.NodeType -eq [System.Xml.XmlNodeType]::Element) { Walk-XmlNode $ch $rmap $mediaEmu $sx $sy $slideCx $slideCy }
+    }
+  }
+
+  # Parse EMU display boxes recursively with nested group transform scaling
   $mediaEmu = @{}
   foreach ($e in $zin.Entries) {
     if ($e.FullName.StartsWith($prefix) -and $e.FullName.EndsWith('.rels') -and $e.FullName.Contains('/_rels/')) {
@@ -536,46 +726,12 @@ try {
         foreach ($rel in $rxml.Relationships.Relationship) {
           if ($rel.Id -and $rel.TargetMode -ne 'External') {
             $np = Norm-ZipPath $owner $rel.Target
-            if ($np -and $np.Contains('/media/')) { $rmap[$rel.Id] = $np }
+            if ($np -and $np.ToLowerInvariant().Contains('/media/')) { $rmap[$rel.Id] = $np }
           }
         }
         if ($rmap.Count -eq 0) { continue }
         $os = $ownerEntry.Open(); $osr = New-Object System.IO.StreamReader($os); $oxml = [xml]$osr.ReadToEnd(); $osr.Dispose(); $os.Dispose()
-        $nodes = $oxml.SelectNodes("//*[local-name()='inline' or local-name()='anchor' or local-name()='pic']")
-        foreach ($nd in $nodes) {
-          $cx = [long]0; $cy = [long]0
-          $cl = 0; $cr = 0; $ct = 0; $cb = 0
-          foreach ($ex in $nd.SelectNodes(".//*[local-name()='extent' or local-name()='ext']")) {
-            if ($ex.Attributes['cx'] -and $ex.Attributes['cy']) {
-              $scx = [long]$ex.Attributes['cx'].Value; $scy = [long]$ex.Attributes['cy'].Value
-              if ($scx -gt $cx) { $cx = $scx }
-              if ($scy -gt $cy) { $cy = $scy }
-            }
-          }
-          foreach ($srNode in $nd.SelectNodes(".//*[local-name()='srcRect']")) {
-            if ($srNode.Attributes['l']) { $cl = [Math]::Max(0, [int]$srNode.Attributes['l'].Value) }
-            if ($srNode.Attributes['r']) { $cr = [Math]::Max(0, [int]$srNode.Attributes['r'].Value) }
-            if ($srNode.Attributes['t']) { $ct = [Math]::Max(0, [int]$srNode.Attributes['t'].Value) }
-            if ($srNode.Attributes['b']) { $cb = [Math]::Max(0, [int]$srNode.Attributes['b'].Value) }
-          }
-          if ($cx -le 0 -or $cy -le 0) { continue }
-          $visX = [Math]::Max(0.05, [Math]::Min(1.0, (100000 - $cl - $cr) / 100000.0))
-          $visY = [Math]::Max(0.05, [Math]::Min(1.0, (100000 - $ct - $cb) / 100000.0))
-          $effCx = [long][Math]::Round($cx / $visX)
-          $effCy = [long][Math]::Round($cy / $visY)
-          foreach ($bl in $nd.SelectNodes(".//*[local-name()='blip']")) {
-            foreach ($at in $bl.Attributes) {
-              if ($at.LocalName -eq 'embed' -and $rmap.ContainsKey($at.Value)) {
-                $mp = $rmap[$at.Value].ToLowerInvariant()
-                if (-not $mediaEmu.ContainsKey($mp)) { $mediaEmu[$mp] = @($effCx, $effCy) }
-                else {
-                  if ($effCx -gt $mediaEmu[$mp][0]) { $mediaEmu[$mp][0] = $effCx }
-                  if ($effCy -gt $mediaEmu[$mp][1]) { $mediaEmu[$mp][1] = $effCy }
-                }
-              }
-            }
-          }
-        }
+        if ($oxml.DocumentElement) { Walk-XmlNode $oxml.DocumentElement $rmap $mediaEmu 1.0 1.0 $slideCx $slideCy }
       } catch {}
     }
   }
@@ -599,13 +755,15 @@ try {
       $nw = $ow; $nh = $oh; $resized = $false
       $nameKey = $name.ToLowerInvariant()
       if ($mediaEmu.ContainsKey($nameKey)) {
-        $reqW = [Math]::Max(32, [int][Math]::Round($mediaEmu[$nameKey][0] / 914400.0 * $targetPpi))
-        $reqH = [Math]::Max(32, [int][Math]::Round($mediaEmu[$nameKey][1] / 914400.0 * $targetPpi))
+        $reqW = [Math]::Max(64, [int][Math]::Round($mediaEmu[$nameKey][0] / 914400.0 * $targetPpi))
+        $reqH = [Math]::Max(64, [int][Math]::Round($mediaEmu[$nameKey][1] / 914400.0 * $targetPpi))
         if ($ow -gt ($reqW * 1.05) -or $oh -gt ($reqH * 1.05)) {
-          $ratio = [Math]::Min($reqW / [double]$ow, [Math]::Min($reqH / [double]$oh, 1.0))
-          $nw = [Math]::Max(1, [int][Math]::Round($ow * $ratio))
-          $nh = [Math]::Max(1, [int][Math]::Round($oh * $ratio))
-          $resized = ($nw -lt $ow -or $nh -lt $oh)
+          $ratio = [Math]::Min([Math]::Max($reqW / [double]$ow, $reqH / [double]$oh), 1.0)
+          if ($ratio -lt 0.95) {
+            $nw = [Math]::Max(1, [int][Math]::Round($ow * $ratio))
+            $nh = [Math]::Max(1, [int][Math]::Round($oh * $ratio))
+            $resized = ($nw -lt $ow -or $nh -lt $oh)
+          }
         }
       } else {
         $longest = [Math]::Max($ow, $oh)
