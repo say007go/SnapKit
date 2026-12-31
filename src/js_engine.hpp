@@ -596,6 +596,23 @@ inline SnapResult parseSnapResult(JSContext *ctx, JSValue val) {
   return res;
 }
 
+inline bool checkPluginSyntax(const Plugin &plugin, std::string &errOut) {
+  JSRuntime *rt = JS_NewRuntime();
+  if (!rt) {
+    errOut = "无法初始化 QuickJS 运行时";
+    return false;
+  }
+  JSContext *ctx = JS_NewContext(rt);
+  JSValue fn = JS_Eval(ctx, plugin.code.data(), plugin.code.size(), "main.js",
+                       JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+  bool ok = !JS_IsException(fn);
+  if (!ok) errOut = jsExceptionString(ctx);
+  else JS_FreeValue(ctx, fn);
+  JS_FreeContext(ctx);
+  JS_FreeRuntime(rt);
+  return ok;
+}
+
 inline SnapResult executePlugin(const Plugin &plugin, const SnapContext &sc,
                                 const std::map<std::string, Json> &inputs,
                                 const RuntimeHostCallbacks &cb) {

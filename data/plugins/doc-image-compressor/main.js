@@ -117,7 +117,7 @@ async function detectLibreOffice(api) {
   return null;
 }
 
-const PY_COMPRESS_SCRIPT = `
+const PY_COMPRESS_SCRIPT = String.raw`
 import io, json, os, posixpath, re, sys, zipfile
 import xml.etree.ElementTree as ET
 from PIL import Image, ImageOps
@@ -429,16 +429,14 @@ print("SNAPKIT_JSON:" + json.dumps({
 }, ensure_ascii=False))
 `;
 
-function buildPsCompressScript(cfgObj) {
-  const cfgB64 = utf8ToBase64(JSON.stringify(cfgObj));
-  return `
+const PS_COMPRESS_TEMPLATE = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName System.Drawing
 
-$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cfgB64}')) | ConvertFrom-Json
+$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CFG_B64__')) | ConvertFrom-Json
 $srcPath = $cfg.srcPath
 $dstPath = $cfg.dstPath
 $targetPpi = [Math]::Max(72, [Math]::Min(300, [int]$cfg.ppi))
@@ -680,9 +678,9 @@ if ($renames.Count -gt 0) {
   if ($outBlobs.Contains('[Content_Types].xml')) {
     $ct = [System.Text.Encoding]::UTF8.GetString($outBlobs['[Content_Types].xml'])
     foreach ($oldBn in $renames.Keys) {
-      $ct = [regex]::Replace($ct, "(?i)<Override\b[^>]*PartName=[`"'][^`"']*/" + [regex]::Escape($oldBn) + "[`"'][^>]*/>", '')
+      $ct = [regex]::Replace($ct, '(?i)<Override\b[^>]*PartName=[\x22\x27][^\x22\x27]*/' + [regex]::Escape($oldBn) + '[\x22\x27][^>]*/>', '')
     }
-    if ($ct -notmatch "(?i)Extension=[`"']jpg[`"']") {
+    if ($ct -notmatch '(?i)Extension=[\x22\x27]jpg[\x22\x27]') {
       $ct = $ct.Replace('</Types>', '<Default Extension="jpg" ContentType="image/jpeg"/></Types>')
     }
     $outBlobs['[Content_Types].xml'] = [System.Text.Encoding]::UTF8.GetBytes($ct)
@@ -723,14 +721,16 @@ $resObj = @{
 }
 Write-Output ('SNAPKIT_JSON:' + ($resObj | ConvertTo-Json -Compress))
 `;
+
+function buildPsCompressScript(cfgObj) {
+  const cfgB64 = utf8ToBase64(JSON.stringify(cfgObj));
+  return PS_COMPRESS_TEMPLATE.replace("__CFG_B64__", cfgB64);
 }
 
-function buildPsOfficeConvertScript(srcPath, dstPath, isPpt) {
-  const cfgB64 = utf8ToBase64(JSON.stringify({ srcPath, dstPath, isPpt }));
-  return `
+const PS_OFFICE_CONVERT_TEMPLATE = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${cfgB64}')) | ConvertFrom-Json
+$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__CFG_B64__')) | ConvertFrom-Json
 if ($cfg.isPpt) {
   $app = $null; $pres = $null
   try {
@@ -758,6 +758,10 @@ if ($cfg.isPpt) {
 }
 Write-Output 'SNAPKIT_JSON:{"ok":true}'
 `;
+
+function buildPsOfficeConvertScript(srcPath, dstPath, isPpt) {
+  const cfgB64 = utf8ToBase64(JSON.stringify({ srcPath, dstPath, isPpt }));
+  return PS_OFFICE_CONVERT_TEMPLATE.replace("__CFG_B64__", cfgB64);
 }
 
 async function convertLegacyToModern(srcPath, targetExt, tempDir, sofficePath, api) {

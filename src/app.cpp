@@ -1452,6 +1452,16 @@ int runSelfTests() {
   }
   emit("[PASS] All 9 built-in plugins parsed & passed schema validation");
 
+  for (auto &t : plugins) {
+    std::string synErr;
+    if (!js::checkPluginSyntax(t, synErr)) {
+      emit("[FAIL] QuickJS syntax check failed for [" + t.manifest.id + "]: " + synErr);
+      writeFileUtf8(logPath, log);
+      return 1;
+    }
+  }
+  emit("[PASS] All 9 built-in plugins compiled cleanly in QuickJS-NG");
+
   // 1. Test QuickJS ES Module async execution + view_kv + context + inputs
   js::RuntimeHostCallbacks cb;
   Plugin kvPlugin;
